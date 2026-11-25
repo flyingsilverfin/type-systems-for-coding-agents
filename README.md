@@ -279,6 +279,54 @@ seconds and no fatigue, and Rust carried no consistent token premium. And every 
 defensible claim is narrower: types help an agent in proportion to how weak its search is, and how much of the
 code that depends on a change it never looks at.
 
+### Architecture, naming and predictable semantics
+
+Without a type checker, an agent navigates by search. That suggests good architecture, consistent naming and
+predictable semantics may matter as much as types: they are what make search return the right list. The results
+partly support this.
+
+**For:**
+
+- **Consistency did the compiler's job for strong agents.** toydb is well structured, and the Python port mirrors
+  it module for module. Python Sonnet and Opus found the sites by searching for an existing sibling of the new
+  variant, and the hits were the same list the compiler gives. No Python Opus run at Tiers 3–5 missed one.
+- **Architecture beat types where they disagreed.** Python's JSON code routes every typed value through one generic
+  fallback, and Rust's makes each type a match arm. Where the two differed, the single generic path was right
+  automatically, while the forced Rust arms were often filled wrongly (DATE as JSON: Rust 3 of 9 right at Tier 4,
+  Python 9 of 9).
+- **Derived tables beat hand-written ones in either language.** At Tier 5, Rust's backup layer has a hand-written
+  reverse lookup table, so a missed entry is silent. Python derives it from the forward table, so it can't be
+  missed.
+- **Agents treat the codebase's conventions as rules.** Python's `case _: panic` convention made most missed
+  variants loud at run time. Because of one Python-only test that pins the list of change kinds, no Python agent added
+  an ALTER kind, and seven said the test was why. One sentence in a module doc ("optional words are left out") moved Opus from 0/3 to 3/3 at
+  Tier 3. These cues steered agents as strongly as compiler errors did, in both directions.
+
+**Against, or at least not shown:**
+
+- **Consistency doesn't help an agent that doesn't search.** The same consistent Python codebase didn't save Haiku,
+  which missed compiler-flagged sites in 6 of 18 runs at Tier 3 and 6 of 15 at Tier 5. The serialization Haiku
+  skipped at Tier 1 sat right next to the types it changed. The compiler helps whether or not the agent looks;
+  naming helps only an agent that greps.
+- **Documented, predictable rules were still missed.** The digest documentation says "constructs are never
+  rewritten", and 15 of 18 runs at Tiers 4 and 5 rewrote BETWEEN/IN in the parser anyway. The lint-through-expansion
+  rule was missed by every run. Predictable semantics only help if the agent applies them, and most of the
+  late-tier failures were exactly this.
+- **We never varied it.** Both codebases were clean and consistent throughout. So the strong agents' success in
+  Python may depend on toydb's quality, and this experiment can't separate the two. Testing the claim directly
+  needs a degraded arm: the same Python code with inconsistent names, scattered dispatch and string-keyed
+  lookups, compared against the clean version.
+- **Types may be what keeps a codebase consistent.** Every run made one change to a pristine codebase. In Rust, the
+  compiler enforces that every match covers every variant, while in Python that consistency holds only by
+  discipline. Over many agent edits, the parser rewrites and one-off special cases seen here could pile up and
+  erode the conventions that make search work. Testing that needs a long-running, multi-change experiment.
+
+**Assessment.** The claim holds for capable agents in the situation tested: in a consistent codebase, naming and
+structure let strong agents find what the compiler would have named. But it is a precondition for search, not a
+replacement for a verifier. It does nothing for an agent that doesn't search or for code it never opens, and
+documented semantics were missed as often as anything else. The two are complementary: good architecture makes
+the compiler's list short and searchable, and the compiler keeps that architecture from drifting.
+
 ### What this does not test: types as a way to think
 
 Everything above treats the type system as a verifier. In that role, the results fit a simple summary: **types
@@ -313,7 +361,9 @@ Open questions:
    A run with them restored would show whether the silent semantic misses are a documentation problem.
 2. **Can encoding more invariants into types bridge the gap?** If a codebase pushes more of its semantic
    rules into the type system, can the compiler start helping with the *what* as well as the *where*?
-3. **Do agents think better in types?** This is the abstraction role of types, which this project does not
+3. **How much of Python's result depends on toydb being well built?** A degraded-codebase arm, and a long run of
+   many agent changes, would test whether architecture substitutes for types or erodes without them.
+4. **Do agents think better in types?** This is the abstraction role of types, which this project does not
    test (see above).
 
 ## Method in Brief
