@@ -182,6 +182,32 @@ A separate replication by Kimi K3.1 Pro, on small SQL engines it wrote itself, f
 But its Rust code was 1.8× the size of its Python, so code size may explain that gap rather than the types. Here
 the Rust codebase is the smaller one.
 
+### 7. Degraded Python code quality didn't hurt strong agents (Tier 5d)
+
+To test whether consistent code is what lets strong agents manage without types, we degraded the Tier 5 Python base
+the way real legacy code degrades. Most `match` statements became dispatch tables keyed by local string spellings
+(`"notlike"`, `"create_table"`), `getattr` visitors or `isinstance` chains, styles and names drift from module to
+module, and about half the defaults that raised for an unknown case now quietly return something.
+
+Behaviour, the work each task needs, every docstring and comment, and the file layout were all held fixed. Six
+reference solutions, ported to the new base, pass every hidden test. A reviewer rated 36 of the 40 changed files
+plausible legacy code and none obfuscation. Measured on the code:
+
+- a grep for a sibling's class name finds 34 of the 63 sites the Rust compiler flags (clean: 63 of 63);
+- 25 of those sites fail silently when missed, where the clean base crashes.
+
+Sonnet and Opus ran the same 6 tasks, 3 repeats each, with the same prompt and hidden tests:
+
+| Model | Degraded Python pass | Clean Python pass | Rust pass | Runs that missed a compiler-flagged site (degraded · clean · Rust) |
+|---|---|---|---|---|
+| Sonnet · medium | 1/18 | 3/18 | 4/18 | 3/15 · 2/15 · 0/15 |
+| Opus · high | 6/18 | 4/18 | 10/18 | 1/15 · 0/15 · 0/15 |
+
+Passes didn't change (7/36 on both bases), and neither did tokens or turns. The degradation produced a handful of
+extra misses, all in the CASE task, mostly at sites that became both ungreppable and silent. Everywhere else, every
+site that grep could no longer find was reached anyway, by every run it applied to. The agents opened the
+dispatching module and followed its local conventions.
+
 ## Specific Outcomes, For and Against
 
 Pass rates compress a lot. The outcomes below are individual cases, each chosen because it shows one mechanism
@@ -240,7 +266,9 @@ clearly.
   All three Rust Opus runs got this right, writing patterns like `(true, Some(Date), Some(Integer) | None)`. All
   three Python Opus runs matched only concrete types and failed on that one rule. The compiler did not force it,
   since both languages used a catch-all. But Rust's `Option` puts "unknown" in front of the agent as a value to
-  match. With three runs each (p ≈ 0.1), and Rust Haiku and Sonnet wrong in 6 of 6, it is a hint, not a result.
+  match. With three runs each (p ≈ 0.1), and Rust Haiku and Sonnet wrong in 6 of 6, it is a hint, not a result. On the
+  degraded Tier 5d base, one Python Opus run got the rule fully right, which weakens it further: Python 1 of 6 vs
+  Rust 3 of 3.
 - **A documentation difference (Tier 3).** Part of Opus's 18 vs. 13 at Tier 3 came from the ALTER digest. The Rust
   module doc stated "optional words are left out" as a rule, and the Python docstring only implied it. Opus got it
   right in Rust 3/3 and in Python 0/3. From Tier 4 on, the docs are identical in both languages.
@@ -312,20 +340,27 @@ partly support this.
   rewritten", and 15 of 18 runs at Tiers 4 and 5 rewrote BETWEEN/IN in the parser anyway. The lint-through-expansion
   rule was missed by every run. Predictable semantics only help if the agent applies them, and most of the
   late-tier failures were exactly this.
-- **We never varied it.** Both codebases were clean and consistent throughout. So the strong agents' success in
-  Python may depend on toydb's quality, and this experiment can't separate the two. Testing the claim directly
-  needs a degraded arm: the same Python code with inconsistent names, scattered dispatch and string-keyed
-  lookups, compared against the clean version.
+- **Degrading naming and predictability barely mattered for strong agents (Tier 5d).** We reran the Tier 5 Python
+  arm on a degraded copy of the base, described in finding 7 above. A grep for a sibling's class name then found
+  only 34 of the 63 sites the compiler flags, and 25 sites that used to crash when missed failed silently instead.
+  Passes didn't move. Strong agents didn't navigate by one grep: they opened the dispatching module, saw the table or
+  visitor, and added the new entry next to its siblings. What held them up was structure, not naming, and structure
+  was kept fixed.
 - **Types may be what keeps a codebase consistent.** Every run made one change to a pristine codebase. In Rust, the
   compiler enforces that every match covers every variant, while in Python that consistency holds only by
   discipline. Over many agent edits, the parser rewrites and one-off special cases seen here could pile up and
   erode the conventions that make search work. Testing that needs a long-running, multi-change experiment.
 
-**Assessment.** The claim holds for capable agents in the situation tested: in a consistent codebase, naming and
-structure let strong agents find what the compiler would have named. But it is a precondition for search, not a
-replacement for a verifier. It does nothing for an agent that doesn't search or for code it never opens, and
-documented semantics were missed as often as anything else. The two are complementary: good architecture makes
-the compiler's list short and searchable, and the compiler keeps that architecture from drifting.
+**Assessment.** The claim holds for capable agents, with a narrower subject than it first suggests. What let strong
+agents find what the compiler would have named was the code's *structure*: one dispatcher per concern, in the
+module you'd expect, with its siblings in view. When naming and defaults were degraded realistically, as in Tier
+5d, they still found nearly everything. Module structure and file layout were held fixed, so whether those can be
+degraded without hurting agents is still open.
+
+Either way, it is a precondition for search, not a replacement for a verifier. It does nothing for an agent that
+doesn't search or for code it never opens, and documented semantics were missed as often as anything else. The two
+are complementary: good architecture makes the compiler's list short and searchable, and the compiler keeps that
+architecture from drifting.
 
 ### What this does not test: types as a way to think
 
@@ -343,7 +378,8 @@ the second job of a type system, as a way to model the problem, barely comes up.
 There is one hint that it might matter. At Tier 5, Rust Opus wrote the "operand of unknown type" case as
 `Some(Integer) | None`, a value of the type it was matching, and got the rule right 3 times out of 3. Python Opus,
 whose code was annotated `DataType | None` but matched only concrete types, missed it 3 times out of 3. The compiler
-enforced nothing there; if anything helped, it was the notation. Three runs a side can't settle it.
+enforced nothing there; if anything helped, it was the notation. Three runs a side can't settle it, and on the
+degraded Tier 5d base one Python Opus run did get it right.
 
 Testing types as abstractions would need a different experiment, for example:
 
@@ -361,8 +397,9 @@ Open questions:
    A run with them restored would show whether the silent semantic misses are a documentation problem.
 2. **Can encoding more invariants into types bridge the gap?** If a codebase pushes more of its semantic
    rules into the type system, can the compiler start helping with the *what* as well as the *where*?
-3. **How much of Python's result depends on toydb being well built?** A degraded-codebase arm, and a long run of
-   many agent changes, would test whether architecture substitutes for types or erodes without them.
+3. **How much of Python's result depends on toydb being well built?** Tier 5d degraded naming, dispatch style and
+   defaults, and strong agents barely noticed. Degrading module structure and layout, and a long run of many agent
+   changes (does consistency erode without types?), are still untested. So is Haiku on the degraded base.
 4. **Do agents think better in types?** This is the abstraction role of types, which this project does not
    test (see above).
 
@@ -389,6 +426,7 @@ Open that file in a browser to explore the data.
 |---|---|
 | `toydb/rust`, `toydb/python` | Upstream [toydb](https://github.com/erikgrinaker/toydb) (commit 2d7cd32) and its structurally parallel Python port (`toydb/PORTING.md`) |
 | `toydb/tiers/t1..t5/{rust,python}` | The five benchmark tiers. Specs live in `toydb/tiers/t3/EXT_SPEC.md`, `toydb/tiers/t4/EXT4_SPEC.md` and `toydb/tiers/t5/EXT5_SPEC.md` (module docs in `EXT4_DOCS.md`, `EXT5_DOCS.md`). Each tier contains `check.sh`, `grade.py`, and `LAYOUT.md` |
+| `toydb/tiers/t5d/python` | Tier 5d: the Tier 5 Python base with degraded code quality (`DEGRADE_SPEC.md`, `BUILD_REPORT.md`) |
 | `toydb/tasks/<task>/` | The 7 tasks (between_in, case, date, distinct, alter, release, bugfix): `SPEC.md` (+ tier addenda) and the visible golden script |
 | `bench/` | Evaluation harness: workspace builders (`make_run*.py`), graders, run lists, transplant scripts, usage guard, and `bench/workflows/` |
 | `analysis/` | `transcripts.py` (tokens, turns, timings, and isolation audit), `render.py` (HTML report generator), and `notes.json` |

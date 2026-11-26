@@ -362,6 +362,13 @@ code {{ font: 12.5px var(--mono); background: var(--chip); padding: 1px 4px; bor
 </section>
 
 <section>
+  <h2>Tier 5d · the tier-5 Python base with degraded code quality (Sonnet, Opus · 3 repeats each)</h2>
+  {bullets(NOTES.get('tier5d', []))}
+  <h3>All tier-5d runs</h3>
+  <div class="scroll">{toydb_runs('t5', 't5d_')}</div>
+</section>
+
+<section>
   <h2>Token cost: Rust vs Python</h2>
   {bullets(NOTES.get('tokens', []))}
   <div class="scroll">{token_table()}</div>

@@ -12,3 +12,6 @@ Otherwise future models could train on the answers and reruns would no longer be
 - `results/*.log`: grading logs, which print expected hidden output in their diffs.
 - The agents' run workspaces and diffs: passing runs are working solutions.
 - `results/t4r_prefix_backup/`: the tier-4 grades before the post-run audit (the raw numbers are in the report).
+- Tier 5d: the reference ports to the degraded base (`toydb/tasks/*/ref/t5d-python*.patch`), the build workspaces
+  and audit records `BUILD_REPORT.md` cites (`build_t5d/`: the per-group copies, the port workspaces, the
+  findability and realism audits), and the tier-5d per-site analysis and summary (`reviews/t5d/`).

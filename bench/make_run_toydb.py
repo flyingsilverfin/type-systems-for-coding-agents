@@ -42,12 +42,12 @@ _bench_end() {{ local rc=$?; _bench_sweep; python3 -c "import json,sys; a=sys.ar
 
 
 def make(task: str, lang: str, run_id: str, model: str = "", effort: str = "", tier: str = "t1", hint: bool = True,
-         readme_from: str | None = None) -> Path:
+         readme_from: str | None = None, src: str | None = None) -> Path:
     ws = ROOT / "runs" / run_id
     if ws.exists():
         shutil.rmtree(ws)
     ws.parent.mkdir(exist_ok=True)
-    subprocess.run(["cp", "-a", "--reflink=auto", str(TOYDB / "tiers" / tier / lang), str(ws)], check=True)
+    subprocess.run(["cp", "-a", "--reflink=auto", str(TOYDB / "tiers" / (src or tier) / lang), str(ws)], check=True)
     for p in ws.rglob("__pycache__"):
         shutil.rmtree(p, ignore_errors=True)
     if readme_from:  # ablation: documentation of an earlier tier (code unchanged)
@@ -99,7 +99,7 @@ def make(task: str, lang: str, run_id: str, model: str = "", effort: str = "", t
                    shell=True, cwd=ws, check=True)
     base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ws, capture_output=True, text=True).stdout.strip()
     meta = dict(run=run_id, task=task, suite=f"toydb-{tier}", tier=tier, lang=lang, model=model, effort=effort,
-                ws=str(ws), hint=hint, readme_from=readme_from, baseline=base, created=time.time(), warm_ok=warm_ok)
+                ws=str(ws), hint=hint, readme_from=readme_from, src=src or tier, baseline=base, created=time.time(), warm_ok=warm_ok)
     (ROOT / "meta").mkdir(exist_ok=True)
     (ROOT / "meta" / f"{run_id}.json").write_text(json.dumps(meta, indent=1))
     return ws
