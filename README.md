@@ -182,7 +182,7 @@ A separate replication by Kimi K3.1 Pro, on small SQL engines it wrote itself, f
 But its Rust code was 1.8× the size of its Python, so code size may explain that gap rather than the types. Here
 the Rust codebase is the smaller one.
 
-### 7. Degraded Python code quality didn't hurt strong agents (Tier 5d)
+### 7. Degraded Python code quality didn't hurt strong agents, but did hurt the weak one (Tier 5d)
 
 To test whether consistent code is what lets strong agents manage without types, we degraded the Tier 5 Python base
 the way real legacy code degrades. Most `match` statements became dispatch tables keyed by local string spellings
@@ -196,17 +196,29 @@ plausible legacy code and none obfuscation. Measured on the code:
 - a grep for a sibling's class name finds 34 of the 63 sites the Rust compiler flags (clean: 63 of 63);
 - 25 of those sites fail silently when missed, where the clean base crashes.
 
-Sonnet and Opus ran the same 6 tasks, 3 repeats each, with the same prompt and hidden tests:
+All three models ran the same 6 tasks, 3 repeats each, with the same prompt and hidden tests:
 
 | Model | Degraded Python pass | Clean Python pass | Rust pass | Runs that missed a compiler-flagged site (degraded · clean · Rust) |
 |---|---|---|---|---|
+| Haiku · low | 0/18 | 0/18 | 1/18 | 10/15 · 6/15 · 0/15 |
 | Sonnet · medium | 1/18 | 3/18 | 4/18 | 3/15 · 2/15 · 0/15 |
 | Opus · high | 6/18 | 4/18 | 10/18 | 1/15 · 0/15 · 0/15 |
 
-Passes didn't change (7/36 on both bases), and neither did tokens or turns. The degradation produced a handful of
-extra misses, all in the CASE task, mostly at sites that became both ungreppable and silent. Everywhere else, every
-site that grep could no longer find was reached anyway, by every run it applied to. The agents opened the
-dispatching module and followed its local conventions.
+For Sonnet and Opus, passes didn't change (7/36 on both bases), and neither did tokens or turns. The degradation
+produced a handful of extra misses, all in the CASE task, mostly at sites that became both ungreppable and silent.
+Everywhere else, every site that grep could no longer find was reached anyway, by every run it applied to. The
+agents opened the dispatching module and followed its local conventions.
+
+Haiku is different. Its passes can't drop below zero, but it missed nearly twice as many compiler-flagged sites (24
+against 13), and the new misses are the sites the degradation made ungreppable or silent. The transcripts show the
+mechanism:
+
+- Haiku found sites by following crashes (a traceback, then `grep "unknown expression"`). That reaches every
+  handler that still raises, and none that now quietly return `None`.
+- Its case-sensitive sibling greps skipped the lowercase string keys.
+
+Sonnet and Opus reached those same sites in every run. The per-run difference for Haiku is not significant
+(p ≈ 0.27), but it points the same way as every tier: Rust 0/15, clean Python 6/15, degraded Python 10/15.
 
 ## Specific Outcomes, For and Against
 
@@ -340,12 +352,14 @@ partly support this.
   rewritten", and 15 of 18 runs at Tiers 4 and 5 rewrote BETWEEN/IN in the parser anyway. The lint-through-expansion
   rule was missed by every run. Predictable semantics only help if the agent applies them, and most of the
   late-tier failures were exactly this.
-- **Degrading naming and predictability barely mattered for strong agents (Tier 5d).** We reran the Tier 5 Python
+- **Degrading naming and predictability barely mattered for strong agents, and mattered for the weak one (Tier 5d).** We reran the Tier 5 Python
   arm on a degraded copy of the base, described in finding 7 above. A grep for a sibling's class name then found
   only 34 of the 63 sites the compiler flags, and 25 sites that used to crash when missed failed silently instead.
   Passes didn't move. Strong agents didn't navigate by one grep: they opened the dispatching module, saw the table or
   visitor, and added the new entry next to its siblings. What held them up was structure, not naming, and structure
-  was kept fixed.
+  was kept fixed. Haiku, which finds sites by following crashes and by one literal grep, missed nearly twice as many
+  flagged sites. So conventions help a weak agent search, but they help it less than a compiler, which took Haiku to
+  every flagged site in Rust.
 - **Types may be what keeps a codebase consistent.** Every run made one change to a pristine codebase. In Rust, the
   compiler enforces that every match covers every variant, while in Python that consistency holds only by
   discipline. Over many agent edits, the parser rewrites and one-off special cases seen here could pile up and
@@ -354,8 +368,9 @@ partly support this.
 **Assessment.** The claim holds for capable agents, with a narrower subject than it first suggests. What let strong
 agents find what the compiler would have named was the code's *structure*: one dispatcher per concern, in the
 module you'd expect, with its siblings in view. When naming and defaults were degraded realistically, as in Tier
-5d, they still found nearly everything. Module structure and file layout were held fixed, so whether those can be
-degraded without hurting agents is still open.
+5d, they still found nearly everything. Haiku did depend on naming and loud failures, and lost ground when they
+went. Module structure and file layout were held fixed, so whether those can be degraded without hurting agents is
+still open.
 
 Either way, it is a precondition for search, not a replacement for a verifier. It does nothing for an agent that
 doesn't search or for code it never opens, and documented semantics were missed as often as anything else. The two
@@ -398,8 +413,8 @@ Open questions:
 2. **Can encoding more invariants into types bridge the gap?** If a codebase pushes more of its semantic
    rules into the type system, can the compiler start helping with the *what* as well as the *where*?
 3. **How much of Python's result depends on toydb being well built?** Tier 5d degraded naming, dispatch style and
-   defaults, and strong agents barely noticed. Degrading module structure and layout, and a long run of many agent
-   changes (does consistency erode without types?), are still untested. So is Haiku on the degraded base.
+   defaults: strong agents barely noticed, and Haiku missed more sites. Degrading module structure and layout, and a long run of many agent
+   changes (does consistency erode without types?), are still untested.
 4. **Do agents think better in types?** This is the abstraction role of types, which this project does not
    test (see above).
 
