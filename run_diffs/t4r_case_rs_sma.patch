@@ -1,0 +1,594 @@
+diff --git a/src/sql/execution/lint.rs b/src/sql/execution/lint.rs
+index f19ac4a..ed93f87 100644
+--- a/src/sql/execution/lint.rs
++++ b/src/sql/execution/lint.rs
+@@ -477,6 +477,12 @@ fn operands(expr: &ast::Expression) -> Vec<&ast::Expression> {
+             | Not(expr) => vec![expr],
+         },
+         ast::Expression::Function(_, args) => args.iter().collect(),
++        ast::Expression::Case(operand, branches, default) => operand
++            .iter()
++            .map(|e| &**e)
++            .chain(branches.iter().flat_map(|(c, r)| [c, r]))
++            .chain(default.iter().map(|e| &**e))
++            .collect(),
+         ast::Expression::All
+         | ast::Expression::Column(..)
+         | ast::Expression::Literal(_)
+diff --git a/src/sql/json.rs b/src/sql/json.rs
+index a5bb7fe..5a09dad 100644
+--- a/src/sql/json.rs
++++ b/src/sql/json.rs
+@@ -297,6 +297,28 @@ pub fn expression(expr: &Expression, node: &Node) -> Json {
+         Subtract(lhs, rhs) => ("_ - _", vec![lhs, rhs]),
+ 
+         Like(lhs, rhs) => ("_ LIKE _", vec![lhs, rhs]),
++
++        // The operator text shows the form of the CASE, with its parts as
++        // arguments in order.
++        Case(operand, branches, default) => {
++            let mut text = "CASE".to_string();
++            let mut args: Vec<&Expression> = Vec::new();
++            if let Some(operand) = operand {
++                text += " _";
++                args.push(operand);
++            }
++            for (condition, result) in branches {
++                text += " WHEN _ THEN _";
++                args.push(condition);
++                args.push(result);
++            }
++            if let Some(default) = default {
++                text += " ELSE _";
++                args.push(default);
++            }
++            text += " END";
++            return operator(&text, args.into_iter(), node);
++        }
+     };
+     operator(op, args.into_iter(), node)
+ }
+diff --git a/src/sql/parser/ast.rs b/src/sql/parser/ast.rs
+index 7323c2a..3752acf 100644
+--- a/src/sql/parser/ast.rs
++++ b/src/sql/parser/ast.rs
+@@ -440,6 +440,9 @@ pub enum Expression {
+     Function(String, Vec<Expression>),
+     /// An operator.
+     Operator(Operator),
++    /// A CASE expression: optional operand (simple form), WHEN/THEN branches,
++    /// and an optional ELSE result.
++    Case(Option<Box<Expression>>, Vec<(Expression, Expression)>, Option<Box<Expression>>),
+     /// A parameter $n of a prepared statement.
+     Parameter(u64),
+ }
+@@ -557,6 +560,12 @@ impl Expression {
+ 
+             Self::Function(_, exprs) => exprs.iter().any(|expr| expr.walk(visitor)),
+ 
++            Self::Case(operand, branches, default) => {
++                operand.iter().all(|expr| expr.walk(visitor))
++                    && branches.iter().all(|(c, r)| c.walk(visitor) && r.walk(visitor))
++                    && default.iter().all(|expr| expr.walk(visitor))
++            }
++
+             Self::All | Self::Column(_, _) | Self::Literal(_) | Self::Parameter(_) => true,
+         }
+     }
+@@ -607,6 +616,19 @@ impl Expression {
+ 
+             Self::Function(_, args) => args.iter().for_each(|arg| arg.collect(visitor, exprs)),
+ 
++            Self::Case(operand, branches, default) => {
++                if let Some(operand) = operand {
++                    operand.collect(visitor, exprs);
++                }
++                for (cond, result) in branches {
++                    cond.collect(visitor, exprs);
++                    result.collect(visitor, exprs);
++                }
++                if let Some(default) = default {
++                    default.collect(visitor, exprs);
++                }
++            }
++
+             Self::All | Self::Column(_, _) | Self::Literal(_) | Self::Parameter(_) => {}
+         }
+     }
+@@ -647,6 +669,11 @@ impl Expression {
+             Self::Function(name, args) => {
+                 Self::Function(name, args.into_iter().map(|arg| arg.transform(f)).collect())
+             }
++            Self::Case(operand, branches, default) => Self::Case(
++                operand.map(|e| Box::new(e.transform(f))),
++                branches.into_iter().map(|(c, r)| (c.transform(f), r.transform(f))).collect(),
++                default.map(|e| Box::new(e.transform(f))),
++            ),
+             expr @ (Self::All | Self::Column(_, _) | Self::Literal(_) | Self::Parameter(_)) => {
+                 expr
+             }
+diff --git a/src/sql/parser/digest.rs b/src/sql/parser/digest.rs
+index 28a7b8f..6907bba 100644
+--- a/src/sql/parser/digest.rs
++++ b/src/sql/parser/digest.rs
+@@ -257,6 +257,9 @@ fn expression(expr: &Expression) -> String {
+         Expression::Function(name, args) => {
+             return format!("{}({})", format_ident(name), expressions(args));
+         }
++        Expression::Case(operand, branches, default) => {
++            return case_text(operand, branches, default);
++        }
+         Expression::Operator(op) => op,
+     };
+ 
+@@ -296,6 +299,26 @@ fn expression(expr: &Expression) -> String {
+     }
+ }
+ 
++/// Formats a CASE expression. Its parts are delimited by keywords, so they
++/// never need parentheses.
++fn case_text(
++    operand: &Option<Box<Expression>>,
++    branches: &[(Expression, Expression)],
++    default: &Option<Box<Expression>>,
++) -> String {
++    let mut text = "CASE".to_string();
++    if let Some(operand) = operand {
++        text += &format!(" {}", expression(operand));
++    }
++    for (condition, result) in branches {
++        text += &format!(" WHEN {} THEN {}", expression(condition), expression(result));
++    }
++    if let Some(default) = default {
++        text += &format!(" ELSE {}", expression(default));
++    }
++    text + " END"
++}
++
+ /// Formats a left-associative infix operator.
+ fn infix(lhs: &Expression, op: &str, rhs: &Expression, precedence: u8) -> String {
+     format!("{} {op} {}", operand(lhs, precedence), operand(rhs, precedence + 1))
+@@ -329,6 +352,7 @@ pub(super) fn precedence(expr: &Expression) -> u8 {
+         | Expression::Column(_, _)
+         | Expression::Literal(_)
+         | Expression::Parameter(_)
++        | Expression::Case(_, _, _)
+         | Expression::Function(_, _) => 11,
+         Expression::Operator(op) => match op {
+             Or(_, _) => 1,
+diff --git a/src/sql/parser/format.rs b/src/sql/parser/format.rs
+index b350af4..0f387e7 100644
+--- a/src/sql/parser/format.rs
++++ b/src/sql/parser/format.rs
+@@ -69,6 +69,9 @@ pub fn expression(expr: &Expression) -> String {
+             return format!("{}({})", ident(name), expressions(args));
+         }
+         Expression::Parameter(n) => return format!("${n}"),
++        Expression::Case(operand, branches, default) => {
++            return case_text(operand, branches, default);
++        }
+         Expression::Operator(op) => op,
+     };
+ 
+@@ -104,6 +107,26 @@ pub fn expression(expr: &Expression) -> String {
+     }
+ }
+ 
++/// Formats a CASE expression. Its parts are delimited by keywords, so they
++/// never need parentheses.
++fn case_text(
++    operand: &Option<Box<Expression>>,
++    branches: &[(Expression, Expression)],
++    default: &Option<Box<Expression>>,
++) -> String {
++    let mut text = "CASE".to_string();
++    if let Some(operand) = operand {
++        text += &format!(" {}", expression(operand));
++    }
++    for (condition, result) in branches {
++        text += &format!(" WHEN {} THEN {}", expression(condition), expression(result));
++    }
++    if let Some(default) = default {
++        text += &format!(" ELSE {}", expression(default));
++    }
++    text + " END"
++}
++
+ /// Writes a name so that the lexer reads it back as the same name, quoting it
+ /// if necessary.
+ pub fn ident(name: &str) -> String {
+diff --git a/src/sql/parser/lexer.rs b/src/sql/parser/lexer.rs
+index 8add63c..265ff07 100644
+--- a/src/sql/parser/lexer.rs
++++ b/src/sql/parser/lexer.rs
+@@ -97,6 +97,7 @@ pub enum Keyword {
+     Bool,
+     Boolean,
+     By,
++    Case,
+     Changes,
+     Commit,
+     Create,
+@@ -109,6 +110,8 @@ pub enum Keyword {
+     Describe,
+     Double,
+     Drop,
++    Else,
++    End,
+     Estimate,
+     Execute,
+     Exists,
+@@ -165,6 +168,7 @@ pub enum Keyword {
+     System,
+     Table,
+     Text,
++    Then,
+     Time,
+     Transaction,
+     True,
+@@ -174,6 +178,7 @@ pub enum Keyword {
+     Varchar,
+     View,
+     Views,
++    When,
+     Where,
+     Write,
+ }
+@@ -195,6 +200,7 @@ impl TryFrom<&str> for Keyword {
+             "bool" => Self::Bool,
+             "boolean" => Self::Boolean,
+             "by" => Self::By,
++            "case" => Self::Case,
+             "changes" => Self::Changes,
+             "commit" => Self::Commit,
+             "create" => Self::Create,
+@@ -207,6 +213,8 @@ impl TryFrom<&str> for Keyword {
+             "describe" => Self::Describe,
+             "double" => Self::Double,
+             "drop" => Self::Drop,
++            "else" => Self::Else,
++            "end" => Self::End,
+             "estimate" => Self::Estimate,
+             "execute" => Self::Execute,
+             "exists" => Self::Exists,
+@@ -263,6 +271,7 @@ impl TryFrom<&str> for Keyword {
+             "system" => Self::System,
+             "table" => Self::Table,
+             "text" => Self::Text,
++            "then" => Self::Then,
+             "time" => Self::Time,
+             "transaction" => Self::Transaction,
+             "true" => Self::True,
+@@ -272,6 +281,7 @@ impl TryFrom<&str> for Keyword {
+             "varchar" => Self::Varchar,
+             "view" => Self::View,
+             "views" => Self::Views,
++            "when" => Self::When,
+             "where" => Self::Where,
+             "write" => Self::Write,
+             _ => return Err("not a keyword"),
+@@ -291,6 +301,7 @@ impl Display for Keyword {
+             Self::Bool => "BOOL",
+             Self::Boolean => "BOOLEAN",
+             Self::By => "BY",
++            Self::Case => "CASE",
+             Self::Changes => "CHANGES",
+             Self::Commit => "COMMIT",
+             Self::Create => "CREATE",
+@@ -303,6 +314,8 @@ impl Display for Keyword {
+             Self::Describe => "DESCRIBE",
+             Self::Double => "DOUBLE",
+             Self::Drop => "DROP",
++            Self::Else => "ELSE",
++            Self::End => "END",
+             Self::Estimate => "ESTIMATE",
+             Self::Execute => "EXECUTE",
+             Self::Exists => "EXISTS",
+@@ -359,6 +372,7 @@ impl Display for Keyword {
+             Self::System => "SYSTEM",
+             Self::Table => "TABLE",
+             Self::Text => "TEXT",
++            Self::Then => "THEN",
+             Self::Time => "TIME",
+             Self::Transaction => "TRANSACTION",
+             Self::True => "TRUE",
+@@ -368,6 +382,7 @@ impl Display for Keyword {
+             Self::Varchar => "VARCHAR",
+             Self::View => "VIEW",
+             Self::Views => "VIEWS",
++            Self::When => "WHEN",
+             Self::Where => "WHERE",
+             Self::Write => "WRITE",
+         })
+diff --git a/src/sql/parser/parser.rs b/src/sql/parser/parser.rs
+index 821e091..9317cb9 100644
+--- a/src/sql/parser/parser.rs
++++ b/src/sql/parser/parser.rs
+@@ -877,6 +877,31 @@ impl Parser<'_> {
+                 ast::Expression::Function(name, args)
+             }
+ 
++            // CASE expression.
++            Token::Keyword(Keyword::Case) => {
++                let operand = match self.peek()? {
++                    Some(Token::Keyword(Keyword::When)) => None,
++                    _ => Some(Box::new(self.parse_expression()?)),
++                };
++                let mut branches = Vec::new();
++                loop {
++                    self.expect(Keyword::When.into())?;
++                    let condition = self.parse_expression()?;
++                    self.expect(Keyword::Then.into())?;
++                    let result = self.parse_expression()?;
++                    branches.push((condition, result));
++                    if !matches!(self.peek()?, Some(Token::Keyword(Keyword::When))) {
++                        break;
++                    }
++                }
++                let default = match self.next_is(Keyword::Else.into()) {
++                    true => Some(Box::new(self.parse_expression()?)),
++                    false => None,
++                };
++                self.expect(Keyword::End.into())?;
++                ast::Expression::Case(operand, branches, default)
++            }
++
+             // Column name, either qualified as table.column or unqualified.
+             Token::Ident(table) if self.next_is(Token::Period) => {
+                 ast::Expression::Column(Some(table), self.next_ident()?)
+diff --git a/src/sql/planner/describe.rs b/src/sql/planner/describe.rs
+index e562b25..bb861d5 100644
+--- a/src/sql/planner/describe.rs
++++ b/src/sql/planner/describe.rs
+@@ -153,6 +153,25 @@ pub fn datatype(expr: &Expression, node: &Node) -> Option<DataType> {
+         },
+         Factorial(expr) => may_return(expr, &[Integer], node).then_some(Integer),
+         SquareRoot(expr) => may_return(expr, &[Integer, Float], node).then_some(Float),
++
++        // The type of the results, if they are all of the same known type
++        // (NULL results don't change it).
++        Case(_, branches, default) => {
++            let mut results = branches.iter().map(|(_, r)| r).chain(default.iter().map(|d| &**d));
++            let mut result = None;
++            for expr in results.by_ref() {
++                if matches!(expr, Constant(Value::Null)) {
++                    continue;
++                }
++                match (result, datatype(expr, node)) {
++                    (_, None) => return None,
++                    (None, Some(t)) => result = Some(t),
++                    (Some(a), Some(b)) if a == b => {}
++                    _ => return None,
++                }
++            }
++            result
++        }
+     }
+ }
+ 
+@@ -185,6 +204,13 @@ pub fn nullable(expr: &Expression, node: &Node) -> bool {
+         | Negate(expr)
+         | Not(expr)
+         | SquareRoot(expr) => nullable(expr, node),
++
++        // Only the results matter, and a missing ELSE yields NULL.
++        Case(_, branches, default) => {
++            default.is_none()
++                || branches.iter().any(|(_, r)| nullable(r, node))
++                || default.iter().any(|d| nullable(d, node))
++        }
+     }
+ }
+ 
+diff --git a/src/sql/planner/planner.rs b/src/sql/planner/planner.rs
+index 7e9bc8a..f0c68c2 100644
+--- a/src/sql/planner/planner.rs
++++ b/src/sql/planner/planner.rs
+@@ -576,6 +576,14 @@ impl<'a, C: Catalog> Planner<'a, C> {
+                 ("sqrt", 1) => SquareRoot(build(Box::new(args.remove(0)))?),
+                 (name, n) => return errinput!("unknown function {name} with {n} arguments"),
+             },
++            ast::Expression::Case(operand, branches, default) => Case(
++                operand.map(build).transpose()?,
++                branches
++                    .into_iter()
++                    .map(|(c, r)| Ok((Self::build_expression(c, scope)?, Self::build_expression(r, scope)?)))
++                    .collect::<Result<_>>()?,
++                default.map(build).transpose()?,
++            ),
+             ast::Expression::Operator(op) => match op {
+                 ast::Operator::And(lhs, rhs) => And(build(lhs)?, build(rhs)?),
+                 ast::Operator::Not(expr) => Not(build(expr)?),
+diff --git a/src/sql/types/expression.rs b/src/sql/types/expression.rs
+index 7312de1..7186d80 100644
+--- a/src/sql/types/expression.rs
++++ b/src/sql/types/expression.rs
+@@ -61,6 +61,12 @@ pub enum Expression {
+ 
+     // a LIKE b: checks if a string matches a pattern.
+     Like(Box<Expression>, Box<Expression>),
++
++    /// CASE [operand] WHEN condition THEN result ... [ELSE result] END. With
++    /// an operand (simple form), each condition is a value that is compared to
++    /// the operand with =. Evaluated lazily: only the parts that are needed to
++    /// determine the result are evaluated.
++    Case(Option<Box<Expression>>, Vec<(Expression, Expression)>, Option<Box<Expression>>),
+ }
+ 
+ impl Expression {
+@@ -114,16 +120,7 @@ impl Expression {
+             // Does not dispatch to Value.cmp() because comparison and sorting
+             // is different for Nulls and NaNs in SQL and code.
+             #[allow(clippy::float_cmp)]
+-            Self::Equal(lhs, rhs) => match (lhs.evaluate(row)?, rhs.evaluate(row)?) {
+-                (Boolean(lhs), Boolean(rhs)) => Boolean(lhs == rhs),
+-                (Integer(lhs), Integer(rhs)) => Boolean(lhs == rhs),
+-                (Integer(lhs), Float(rhs)) => Boolean(lhs as f64 == rhs),
+-                (Float(lhs), Integer(rhs)) => Boolean(lhs == rhs as f64),
+-                (Float(lhs), Float(rhs)) => Boolean(lhs == rhs),
+-                (String(lhs), String(rhs)) => Boolean(lhs == rhs),
+-                (Null, _) | (_, Null) => Null,
+-                (lhs, rhs) => return errinput!("can't compare {lhs} and {rhs}"),
+-            },
++            Self::Equal(lhs, rhs) => Self::equal(lhs.evaluate(row)?, rhs.evaluate(row)?)?,
+ 
+             Self::GreaterThan(lhs, rhs) => match (lhs.evaluate(row)?, rhs.evaluate(row)?) {
+                 #[allow(clippy::bool_comparison)]
+@@ -190,6 +187,37 @@ impl Expression {
+             },
+             Self::Subtract(lhs, rhs) => lhs.evaluate(row)?.checked_sub(&rhs.evaluate(row)?)?,
+ 
++            // CASE: evaluates the conditions in order until one is chosen, and
++            // only then evaluates its result. Nothing else is evaluated. The
++            // simple form compares each value with the operand using =.
++            Self::Case(operand, branches, default) => {
++                let operand = operand.as_ref().map(|operand| operand.evaluate(row)).transpose()?;
++                for (condition, result) in branches {
++                    let chosen = match &operand {
++                        Some(operand) => {
++                            Self::equal(operand.clone(), condition.evaluate(row)?)?
++                                == Boolean(true)
++                        }
++                        None => match condition.evaluate(row)? {
++                            Boolean(b) => b,
++                            Null => false,
++                            value => {
++                                return errinput!(
++                                    "CASE condition returned {value}, expected boolean"
++                                );
++                            }
++                        },
++                    };
++                    if chosen {
++                        return result.evaluate(row);
++                    }
++                }
++                match default {
++                    Some(default) => default.evaluate(row)?,
++                    None => Null,
++                }
++            }
++
+             // LIKE pattern matching, using _ and % as single- and
+             // multi-character wildcards. Inputs must be strings. NULLs yield
+             // NULL. There's no support for escaping an _ and %.
+@@ -207,6 +235,23 @@ impl Expression {
+         })
+     }
+ 
++    /// Compares two values for equality. Must be of same type, except floats
++    /// and integers which are interchangeable. NULLs yield NULL.
++    #[allow(clippy::float_cmp)]
++    fn equal(lhs: Value, rhs: Value) -> Result<Value> {
++        use Value::*;
++        Ok(match (lhs, rhs) {
++            (Boolean(lhs), Boolean(rhs)) => Boolean(lhs == rhs),
++            (Integer(lhs), Integer(rhs)) => Boolean(lhs == rhs),
++            (Integer(lhs), Float(rhs)) => Boolean(lhs as f64 == rhs),
++            (Float(lhs), Integer(rhs)) => Boolean(lhs == rhs as f64),
++            (Float(lhs), Float(rhs)) => Boolean(lhs == rhs),
++            (String(lhs), String(rhs)) => Boolean(lhs == rhs),
++            (Null, _) | (_, Null) => Null,
++            (lhs, rhs) => return errinput!("can't compare {lhs} and {rhs}"),
++        })
++    }
++
+     /// Recursively walks the expression tree depth-first, calling the given
+     /// closure until it returns false. Returns true otherwise.
+     pub fn walk(&self, visitor: &mut impl FnMut(&Expression) -> bool) -> bool {
+@@ -234,6 +279,12 @@ impl Expression {
+             | Self::Not(expr)
+             | Self::SquareRoot(expr) => expr.walk(visitor),
+ 
++            Self::Case(operand, branches, default) => {
++                operand.iter().all(|expr| expr.walk(visitor))
++                    && branches.iter().all(|(c, r)| c.walk(visitor) && r.walk(visitor))
++                    && default.iter().all(|expr| expr.walk(visitor))
++            }
++
+             Self::Constant(_) | Self::Column(_) => true,
+         }
+     }
+@@ -246,7 +297,9 @@ impl Expression {
+     }
+ 
+     /// Transforms the expression by recursively applying the given closures
+-    /// depth-first to each node before/after descending.
++    /// depth-first to each node before/after descending. CASE expressions are
++    /// opaque: the closures are applied to the CASE node itself, but not to
++    /// anything inside it.
+     pub fn transform(
+         mut self,
+         before: &impl Fn(Self) -> Result<Self>,
+@@ -280,7 +333,7 @@ impl Expression {
+             Self::Negate(expr) => Self::Negate(xform(expr)?),
+             Self::Not(expr) => Self::Not(xform(expr)?),
+ 
+-            expr @ (Self::Constant(_) | Self::Column(_)) => expr,
++            expr @ (Self::Constant(_) | Self::Column(_) | Self::Case(..)) => expr,
+         };
+         self = after(self)?;
+         Ok(self)
+@@ -422,17 +475,23 @@ impl Expression {
+ 
+     /// Replaces column references from → to.
+     pub fn replace_column(self, from: usize, to: usize) -> Self {
+-        let xform = |expr| match expr {
+-            Expression::Column(i) if i == from => Expression::Column(to),
+-            expr => expr,
+-        };
+-        self.transform(&|e| Ok(xform(e)), &Ok).unwrap() // infallible
++        self.map_columns(&|i| if i == from { to } else { i })
+     }
+ 
+     /// Shifts column references by the given amount (can be negative).
+     pub fn shift_column(self, diff: isize) -> Self {
++        self.map_columns(&|i| (i as isize + diff) as usize)
++    }
++
++    /// Maps all column references, including those inside CASE expressions.
++    fn map_columns(self, f: &impl Fn(usize) -> usize) -> Self {
+         let xform = |expr| match expr {
+-            Expression::Column(i) => Expression::Column((i as isize + diff) as usize),
++            Expression::Column(i) => Expression::Column(f(i)),
++            Expression::Case(operand, branches, default) => Expression::Case(
++                operand.map(|e| Box::new(e.map_columns(f))),
++                branches.into_iter().map(|(c, r)| (c.map_columns(f), r.map_columns(f))).collect(),
++                default.map(|e| Box::new(e.map_columns(f))),
++            ),
+             expr => expr,
+         };
+         self.transform(&|e| Ok(xform(e)), &Ok).unwrap() // infallible
+@@ -499,6 +558,23 @@ impl<'a> Display for ExpressionDisplay<'a> {
+             Subtract(lhs, rhs) => write!(f, "{} - {}", group(lhs), group(rhs))?,
+ 
+             Like(lhs, rhs) => write!(f, "{} LIKE {}", group(lhs), group(rhs))?,
++
++            // The parts of a CASE are delimited by keywords, so they are never
++            // grouped.
++            Case(operand, branches, default) => {
++                let part = |expr: &'a Expression| ExpressionDisplay::new(expr, self.node, 0);
++                write!(f, "CASE")?;
++                if let Some(operand) = operand {
++                    write!(f, " {}", part(operand))?;
++                }
++                for (condition, result) in branches {
++                    write!(f, " WHEN {} THEN {}", part(condition), part(result))?;
++                }
++                if let Some(default) = default {
++                    write!(f, " ELSE {}", part(default))?;
++                }
++                write!(f, " END")?;
++            }
+         }
+ 
+         if precedence < self.parent_precedence {
+@@ -519,7 +595,7 @@ impl<'a> ExpressionDisplay<'a> {
+     fn precedence(expr: &Expression) -> u8 {
+         use Expression::*;
+         match expr {
+-            Column(_) | Constant(_) | SquareRoot(_) => 11,
++            Column(_) | Constant(_) | SquareRoot(_) | Case(..) => 11,
+             Identity(_) | Negate(_) => 10,
+             Factorial(_) => 9,
+             Exponentiate(_, _) => 8,

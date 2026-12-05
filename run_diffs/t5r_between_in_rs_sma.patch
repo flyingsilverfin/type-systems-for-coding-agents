@@ -1,0 +1,331 @@
+diff --git a/src/sql/execution/system.rs b/src/sql/execution/system.rs
+index f2c6db2..ca4b781 100644
+--- a/src/sql/execution/system.rs
++++ b/src/sql/execution/system.rs
+@@ -348,7 +348,7 @@ pub fn keyword_category(keyword: Keyword) -> &'static str {
+         | Refresh | Reset | Revoke | Rollback | Select | Set | Show | Update => "statement",
+         keyword if keyword.datatype().is_some() => "type",
+         True | False | Null | NaN | Infinity => "literal",
+-        And | Or | Not | Like | Is => "operator",
++        And | Or | Not | Like | Is | Between | In => "operator",
+         _ => "reserved",
+     }
+ }
+diff --git a/src/sql/parser/lexer.rs b/src/sql/parser/lexer.rs
+index 87bc3d3..46b7bc2 100644
+--- a/src/sql/parser/lexer.rs
++++ b/src/sql/parser/lexer.rs
+@@ -96,6 +96,7 @@ pub enum Keyword {
+     Asc,
+     Audit,
+     Begin,
++    Between,
+     Bool,
+     Boolean,
+     By,
+@@ -128,6 +129,7 @@ pub enum Keyword {
+     Having,
+     If,
+     Import,
++    In,
+     Index,
+     Infinity,
+     Inner,
+@@ -213,6 +215,7 @@ impl TryFrom<&str> for Keyword {
+             "audit" => Self::Audit,
+             "and" => Self::And,
+             "begin" => Self::Begin,
++            "between" => Self::Between,
+             "bool" => Self::Bool,
+             "boolean" => Self::Boolean,
+             "by" => Self::By,
+@@ -245,6 +248,7 @@ impl TryFrom<&str> for Keyword {
+             "having" => Self::Having,
+             "if" => Self::If,
+             "import" => Self::Import,
++            "in" => Self::In,
+             "index" => Self::Index,
+             "infinity" => Self::Infinity,
+             "inner" => Self::Inner,
+@@ -328,6 +332,7 @@ impl Display for Keyword {
+             Self::Audit => "AUDIT",
+             Self::And => "AND",
+             Self::Begin => "BEGIN",
++            Self::Between => "BETWEEN",
+             Self::Bool => "BOOL",
+             Self::Boolean => "BOOLEAN",
+             Self::By => "BY",
+@@ -360,6 +365,7 @@ impl Display for Keyword {
+             Self::Having => "HAVING",
+             Self::If => "IF",
+             Self::Import => "IMPORT",
++            Self::In => "IN",
+             Self::Index => "INDEX",
+             Self::Infinity => "INFINITY",
+             Self::Inner => "INNER",
+@@ -434,13 +440,14 @@ impl Display for Keyword {
+ 
+ impl Keyword {
+     /// All keywords.
+-    pub const ALL: [Keyword; 106] = [
++    pub const ALL: [Keyword; 108] = [
+         Self::Analyze,
+         Self::And,
+         Self::As,
+         Self::Asc,
+         Self::Audit,
+         Self::Begin,
++        Self::Between,
+         Self::Bool,
+         Self::Boolean,
+         Self::By,
+@@ -473,6 +480,7 @@ impl Keyword {
+         Self::Having,
+         Self::If,
+         Self::Import,
++        Self::In,
+         Self::Index,
+         Self::Infinity,
+         Self::Inner,
+@@ -560,6 +568,7 @@ impl Keyword {
+ /// lexical tokens (e.g. keyword, number, string, etc), which are passed on to
+ /// the SQL parser. In doing so, it strips away basic syntactic noise such as
+ /// whitespace, case, and quotes, and performs initial symbol validation.
++#[derive(Clone)]
+ pub struct Lexer<'a> {
+     input: &'a str,
+     chars: Peekable<Chars<'a>>,
+diff --git a/src/sql/parser/parser.rs b/src/sql/parser/parser.rs
+index 21194c5..20205a0 100644
+--- a/src/sql/parser/parser.rs
++++ b/src/sql/parser/parser.rs
+@@ -16,6 +16,9 @@ use crate::sql::types::{DataType, Privilege};
+ /// the planner.
+ pub struct Parser<'a> {
+     pub lexer: Peekable<Lexer<'a>>,
++    /// True while parsing the top level of a column DEFAULT expression, where
++    /// a NOT not followed by BETWEEN or IN ends the expression.
++    default_context: bool,
+ }
+ 
+ impl Parser<'_> {
+@@ -44,7 +47,7 @@ impl Parser<'_> {
+ 
+     /// Creates a new parser for the given raw SQL string.
+     fn new(input: &str) -> Parser<'_> {
+-        Parser { lexer: Lexer::new(input).peekable() }
++        Parser { lexer: Lexer::new(input).peekable(), default_context: false }
+     }
+ 
+     /// Fetches the next lexer token, or errors if none is found.
+@@ -312,7 +315,12 @@ impl Parser<'_> {
+                     }
+                     column.nullable = Some(false)
+                 }
+-                Keyword::Default => column.default = Some(self.parse_expression()?),
++                Keyword::Default => {
++                    self.default_context = true;
++                    let default = self.parse_expression();
++                    self.default_context = false;
++                    column.default = Some(default?)
++                }
+                 Keyword::Unique => column.unique = true,
+                 Keyword::Index => column.index = true,
+                 Keyword::References => column.references = Some(self.next_ident()?),
+@@ -1019,7 +1027,19 @@ impl Parser<'_> {
+         // The right-hand side expression parsing will recursively apply any
+         // infix operators at or above this operator's precedence to the
+         // right-hand side.
+-        while let Some(infix) = self.parse_infix_operator_at(min_precedence) {
++        loop {
++            match self.parse_between_in(lhs, min_precedence)? {
++                Ok(mut expr) => {
++                    // Postfix operators may follow, as after an equality.
++                    while let Some(postfix) = self.parse_postfix_operator_at(min_precedence)? {
++                        expr = postfix.into_expression(expr)
++                    }
++                    lhs = expr;
++                    continue;
++                }
++                Err(l) => lhs = l,
++            }
++            let Some(infix) = self.parse_infix_operator_at(min_precedence) else { break };
+             let next_precedence = infix.precedence() + infix.associativity();
+             let rhs = self.parse_expression_at(next_precedence)?;
+             lhs = infix.into_expression(lhs, rhs);
+@@ -1034,6 +1054,97 @@ impl Parser<'_> {
+         Ok(lhs)
+     }
+ 
++    /// Parses an expression nested in parentheses, arguments or lists, where
++    /// the column DEFAULT context does not apply.
++    fn parse_nested_expression(&mut self) -> Result<ast::Expression> {
++        let outer = std::mem::replace(&mut self.default_context, false);
++        let result = self.parse_expression();
++        self.default_context = outer;
++        result
++    }
++
++    /// Parses BETWEEN/IN (optionally preceded by NOT) after lhs, if present at
++    /// sufficient precedence. Desugars into the expanded operators.
++    fn parse_between_in(
++        &mut self,
++        lhs: ast::Expression,
++        min_precedence: Precedence,
++    ) -> Result<std::result::Result<ast::Expression, ast::Expression>> {
++        const PRECEDENCE: Precedence = 4;
++        if PRECEDENCE < min_precedence {
++            return Ok(Err(lhs));
++        }
++        let (not, kw) = match self.peek()? {
++            Some(Token::Keyword(Keyword::Between)) => (false, Keyword::Between),
++            Some(Token::Keyword(Keyword::In)) => (false, Keyword::In),
++            Some(Token::Keyword(Keyword::Not)) => {
++                if self.default_context {
++                    let mut ahead = self.lexer.clone();
++                    ahead.next();
++                    match ahead.next() {
++                        Some(Ok(Token::Keyword(k @ (Keyword::Between | Keyword::In)))) => {
++                            (true, k)
++                        }
++                        _ => return Ok(Err(lhs)),
++                    }
++                } else {
++                    self.next()?;
++                    match self.next()? {
++                        Token::Keyword(k @ (Keyword::Between | Keyword::In)) => (true, k),
++                        token => return errinput!("unexpected token {token}"),
++                    }
++                }
++            }
++            _ => return Ok(Err(lhs)),
++        };
++        // Consume the keyword(s) as needed.
++        if not && self.default_context {
++            self.next()?;
++            self.next()?;
++        } else if !not {
++            self.next()?;
++        }
++        use ast::Operator::*;
++        let b = |e: ast::Expression| Box::new(e);
++        let mut expr: ast::Expression = if kw == Keyword::Between {
++            let low = self.parse_expression_at(PRECEDENCE + 1)?;
++            self.expect(Keyword::And.into())?;
++            let high = self.parse_expression_at(PRECEDENCE + 1)?;
++            And(
++                b(GreaterThanOrEqual(b(lhs.clone()), b(low)).into()),
++                b(LessThanOrEqual(b(lhs), b(high)).into()),
++            )
++            .into()
++        } else {
++            self.expect(Token::OpenParen)?;
++            let outer = std::mem::replace(&mut self.default_context, false);
++            let mut items = Vec::new();
++            let result: Result<()> = (|| {
++                loop {
++                    items.push(self.parse_expression()?);
++                    if self.next_is(Token::Comma) {
++                        continue;
++                    }
++                    self.expect(Token::CloseParen)?;
++                    return Ok(());
++                }
++            })();
++            self.default_context = outer;
++            result?;
++            let mut it = items.into_iter();
++            let first = it.next().unwrap();
++            let mut acc: ast::Expression = Equal(b(lhs.clone()), b(first)).into();
++            for item in it {
++                acc = Or(b(acc), b(Equal(b(lhs.clone()), b(item)).into())).into();
++            }
++            acc
++        };
++        if not {
++            expr = Not(b(expr)).into();
++        }
++        Ok(Ok(expr))
++    }
++
+     /// Parses an expression atom. This is either:
+     ///
+     /// * A literal value.
+@@ -1067,7 +1178,7 @@ impl Parser<'_> {
+                     if !args.is_empty() {
+                         self.expect(Token::Comma)?;
+                     }
+-                    args.push(self.parse_expression()?);
++                    args.push(self.parse_nested_expression()?);
+                 }
+                 ast::Expression::Function(name, args)
+             }
+@@ -1080,7 +1191,7 @@ impl Parser<'_> {
+ 
+             // Parenthesized expression.
+             Token::OpenParen => {
+-                let expr = self.parse_expression()?;
++                let expr = self.parse_nested_expression()?;
+                 self.expect(Token::CloseParen)?;
+                 expr
+             }
+diff --git a/src/sql/testscripts/ext5/sys_language b/src/sql/testscripts/ext5/sys_language
+index a9801e5..4251a3f 100644
+--- a/src/sql/testscripts/ext5/sys_language
++++ b/src/sql/testscripts/ext5/sys_language
+@@ -26,6 +26,7 @@ toydb_keywords.word, toydb_keywords.category
+ 'ASC', 'reserved'
+ 'AUDIT', 'reserved'
+ 'BEGIN', 'statement'
++'BETWEEN', 'operator'
+ 'BOOL', 'type'
+ 'BOOLEAN', 'type'
+ 'BY', 'reserved'
+@@ -58,6 +59,7 @@ toydb_keywords.word, toydb_keywords.category
+ 'HAVING', 'reserved'
+ 'IF', 'reserved'
+ 'IMPORT', 'statement'
++'IN', 'operator'
+ 'INDEX', 'reserved'
+ 'INFINITY', 'literal'
+ 'INNER', 'reserved'
+@@ -131,11 +133,13 @@ toydb_keywords.word, toydb_keywords.category
+ > SELECT word FROM toydb_keywords WHERE category = 'operator'
+ ---
+ 'literal', 5
+-'operator', 5
++'operator', 7
+ 'reserved', 61
+ 'statement', 26
+ 'type', 9
+ 'AND'
++'BETWEEN'
++'IN'
+ 'IS'
+ 'LIKE'
+ 'NOT'
+diff --git a/src/sql/testscripts/ext5/sys_queries b/src/sql/testscripts/ext5/sys_queries
+index d0bac81..5ce5eee 100644
+--- a/src/sql/testscripts/ext5/sys_queries
++++ b/src/sql/testscripts/ext5/sys_queries
+@@ -34,7 +34,7 @@ Projection: wide.n
+ > SELECT count(*) FROM toydb_keywords
+ ---
+ 'none'
+-106
++108
+ 
+ # Statements other than queries fail as for a name that is not a table.
+ !> INSERT INTO toydb_tables VALUES ('x', 'admin', 'id', 1, 0, 0)
+diff --git a/tests/scripts/ext5/sys_cluster b/tests/scripts/ext5/sys_cluster
+index edf0707..d74cc34 100644
+--- a/tests/scripts/ext5/sys_cluster
++++ b/tests/scripts/ext5/sys_cluster
+@@ -36,6 +36,6 @@ c1: 'u'
+ c2: 't'
+ c3: 't', 'id'
+ c3: 'u', 'k'
+-c2: 106, 'ANALYZE', 'WRITE'
++c2: 108, 'ANALYZE', 'WRITE'
+ c3: 'aggregate', 5
+ c3: 'scalar', 1

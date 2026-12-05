@@ -1,0 +1,1242 @@
+diff --git a/tests/e2e/scripts/ext5/sys_cluster b/tests/e2e/scripts/ext5/sys_cluster
+index edf0707..6e85854 100644
+--- a/tests/e2e/scripts/ext5/sys_cluster
++++ b/tests/e2e/scripts/ext5/sys_cluster
+@@ -37,5 +37,5 @@ c2: 't'
+ c3: 't', 'id'
+ c3: 'u', 'k'
+ c2: 106, 'ANALYZE', 'WRITE'
+-c3: 'aggregate', 5
+-c3: 'scalar', 1
++c3: 'aggregate', 7
++c3: 'scalar', 5
+diff --git a/tests/sql/testscripts/ext5/sys_language b/tests/sql/testscripts/ext5/sys_language
+index a9801e5..5eb58a3 100644
+--- a/tests/sql/testscripts/ext5/sys_language
++++ b/tests/sql/testscripts/ext5/sys_language
+@@ -8,12 +8,18 @@
+ 'FLOAT', 'DOUBLE, FLOAT', 'float8', 701, 3
+ 'STRING', 'STRING, TEXT, VARCHAR', 'text', 25, 4
+ toydb_functions.name, toydb_functions.kind, toydb_functions.arguments
++'abs', 'scalar', 1
+ 'avg', 'aggregate', 1
++'bool_and', 'aggregate', 1
++'bool_or', 'aggregate', 1
+ 'count', 'aggregate', 1
++'length', 'scalar', 1
++'lower', 'scalar', 1
+ 'max', 'aggregate', 1
+ 'min', 'aggregate', 1
+ 'sqrt', 'scalar', 1
+ 'sum', 'aggregate', 1
++'upper', 'scalar', 1
+ 
+ # Every reserved keyword, with its category: statement, type, literal,
+ # operator or reserved, the first that applies.
+diff --git a/toydb/sql/execution/aggregator.py b/toydb/sql/execution/aggregator.py
+index 7433836..b435fe6 100644
+--- a/toydb/sql/execution/aggregator.py
++++ b/toydb/sql/execution/aggregator.py
+@@ -7,7 +7,7 @@ from abc import ABC
+ from dataclasses import dataclass
+ from typing import ClassVar
+ 
+-from toydb.error import panic
++from toydb.error import errinput, panic
+ from toydb.iter import IntoIter, Map
+ from toydb.sql.planner import Aggregate
+ from toydb.sql.types import Expression, Row, Rows, Value
+@@ -86,6 +86,8 @@ class Accumulator(ABC):
+     the updated accumulator."""
+ 
+     Average: ClassVar[type["Average"]]
++    BoolAnd: ClassVar[type["BoolAnd"]]
++    BoolOr: ClassVar[type["BoolOr"]]
+     Count: ClassVar[type["Count"]]
+     Max: ClassVar[type["Max"]]
+     Min: ClassVar[type["Min"]]
+@@ -104,6 +106,15 @@ class Accumulator(ABC):
+             return self
+         if isinstance(self, Average):
+             return Average(self.count + 1, self.sum.checked_add(value))
++        if isinstance(self, (BoolAnd, BoolOr)):
++            name = "BOOL_AND" if isinstance(self, BoolAnd) else "BOOL_OR"
++            if not isinstance(value, Value.Boolean):
++                raise errinput(f"can't {name} {value}")
++            if self.value_ is None:
++                return type(self)(value.value)
++            if isinstance(self, BoolAnd):
++                return BoolAnd(self.value_ and value.value)
++            return BoolOr(self.value_ or value.value)
+         if isinstance(self, Count):
+             return Count(self.count + 1)
+         if isinstance(self, Max):
+@@ -130,6 +141,10 @@ class Accumulator(ABC):
+             return self.sum.checked_div(Value.Integer(self.count))
+         elif isinstance(self, Count):
+             return Value.Integer(self.count)
++        elif isinstance(self, (BoolAnd, BoolOr)):
++            if self.value_ is None:
++                return Value.Null()
++            return Value.Boolean(self.value_)
+         elif isinstance(self, _MAX_MIN_SUM):
+             if self.value_ is None:
+                 return Value.Null()
+@@ -164,11 +179,23 @@ class Sum(Accumulator):
+     value_: Value | None
+ 
+ 
++@dataclass(frozen=True)
++class BoolAnd(Accumulator):
++    value_: bool | None
++
++
++@dataclass(frozen=True)
++class BoolOr(Accumulator):
++    value_: bool | None
++
++
+ Accumulator.Average = Average
+ Accumulator.Count = Count
+ Accumulator.Max = Max
+ Accumulator.Min = Min
+ Accumulator.Sum = Sum
++Accumulator.BoolAnd = BoolAnd
++Accumulator.BoolOr = BoolOr
+ 
+ _MAX_MIN_SUM = (Max, Min, Sum)
+ 
+@@ -178,4 +205,6 @@ _ACCUMULATOR_FOR = {
+     Aggregate.Max: lambda: Max(None),
+     Aggregate.Min: lambda: Min(None),
+     Aggregate.Sum: lambda: Sum(None),
++    Aggregate.BoolAnd: lambda: BoolAnd(None),
++    Aggregate.BoolOr: lambda: BoolOr(None),
+ }
+diff --git a/toydb/sql/execution/digest.py b/toydb/sql/execution/digest.py
+index b97c55d..1de42cc 100644
+--- a/toydb/sql/execution/digest.py
++++ b/toydb/sql/execution/digest.py
+@@ -60,7 +60,8 @@ def _stmt_explain(stmt) -> str:
+ 
+ def _stmt_create_table(stmt) -> str:
+     items = ", ".join(map(format_table_item, stmt.items()))
+-    return f"CREATE TABLE {format_ident(stmt.name)} ({items})"
++    prefix = "IF NOT EXISTS " if stmt.if_not_exists else ""
++    return f"CREATE TABLE {prefix}{format_ident(stmt.name)} ({items})"
+ 
+ 
+ def _stmt_drop_table(stmt) -> str:
+@@ -71,6 +72,8 @@ def _stmt_insert(stmt) -> str:
+     output = f"INSERT INTO {format_ident(stmt.table)}"
+     if stmt.columns is not None:
+         output += f" ({', '.join(map(format_ident, stmt.columns))})"
++    if stmt.query is not None:
++        return f"{output} {digest(stmt.query)}"
+     rows = ", ".join(f"({format_exprs(row)})" for row in stmt.values)
+     return f"{output} VALUES {rows}"
+ 
+diff --git a/toydb/sql/execution/executor.py b/toydb/sql/execution/executor.py
+index e17281b..42b7606 100644
+--- a/toydb/sql/execution/executor.py
++++ b/toydb/sql/execution/executor.py
+@@ -90,6 +90,10 @@ class Executor:
+         if isinstance(plan, Plan.CreateTable):
+             schema, checks = plan.schema, plan.checks
+             name = schema.name
++            if plan.if_not_exists and self.txn.get_table(name) is not None:
++                existing = ExecutionResult.CreateTable(name)
++                existing.created = False
++                return existing
+             if checks:
+                 # Creates the table along with its constraints.
+                 create_checks(self.txn, schema, checks)
+@@ -111,7 +115,12 @@ class Executor:
+         # INSERT
+         elif isinstance(plan, Plan.Insert):
+             source = self.execute_node(plan.source)
+-            count = self.insert(plan.table, plan.column_map, source)
++            count = self.insert(
++                plan.table,
++                plan.column_map,
++                source,
++                not isinstance(plan.source, Node.Values),
++            )
+             return ExecutionResult.Insert(count)
+ 
+         # SELECT
+@@ -306,7 +315,13 @@ class Executor:
+         self.txn.delete(table, ids)
+         return count
+ 
+-    def insert(self, table: Table, column_map: dict[int, int] | None, source: Rows) -> int:
++    def insert(
++        self,
++        table: Table,
++        column_map: dict[int, int] | None,
++        source: Rows,
++        materialize: bool = False,
++    ) -> int:
+         """INSERT: inserts rows into a table from the given source.
+ 
+         If given, column_map contains the mapping of table → source columns
+@@ -314,6 +329,9 @@ class Executor:
+         corresponds to those in table, but a tail of source columns may be
+         missing.
+         """
++        if materialize:
++            # The source is evaluated completely before any row is checked.
++            source = list(source)
+         rows = [self.build_row(table, column_map, values) for values in source]
+         count = len(rows)
+         self.check_rows(table, rows)
+@@ -408,6 +426,7 @@ class ExecutionResult(ABC):
+ @dataclass
+ class CreateTable(ExecutionResult):
+     name: str
++    created = True  # plain attribute, not a field: False if the table already existed
+ 
+ 
+ @dataclass
+diff --git a/toydb/sql/execution/json.py b/toydb/sql/execution/json.py
+index 92e2be6..1f3cece 100644
+--- a/toydb/sql/execution/json.py
++++ b/toydb/sql/execution/json.py
+@@ -255,6 +255,8 @@ _AGGREGATE_NAMES: dict[type[Aggregate], str] = {
+     Aggregate.Max: "max",
+     Aggregate.Min: "min",
+     Aggregate.Sum: "sum",
++    Aggregate.BoolAnd: "bool_and",
++    Aggregate.BoolOr: "bool_or",
+ }
+ 
+ 
+@@ -301,6 +303,10 @@ _EXPRESSIONS: dict[str, _ExprEncoder] = {
+     "negate": lambda e, node: _op(node, "-_", e.expr),
+     "remainder": lambda e, node: _op(node, "_ % _", e.lhs, e.rhs),
+     "squareroot": lambda e, node: _op(node, "sqrt(_)", e.expr),
++    "abs": lambda e, node: _op(node, "abs(_)", e.expr),
++    "length": lambda e, node: _op(node, "length(_)", e.expr),
++    "upper": lambda e, node: _op(node, "upper(_)", e.expr),
++    "lower": lambda e, node: _op(node, "lower(_)", e.expr),
+     "subtract": lambda e, node: _op(node, "_ - _", e.lhs, e.rhs),
+     "like": lambda e, node: _op(node, "_ LIKE _", e.lhs, e.rhs),
+ }
+diff --git a/toydb/sql/execution/lint.py b/toydb/sql/execution/lint.py
+index 7bd5409..2e52624 100644
+--- a/toydb/sql/execution/lint.py
++++ b/toydb/sql/execution/lint.py
+@@ -213,6 +213,8 @@ class Linter:
+         for row in stmt.values:
+             for expr in row:
+                 self.lint_expression(expr, scope)
++        if stmt.query is not None:
++            self.lint_select(stmt.query, types)
+ 
+     def _visit_update(self, stmt: Any, types: list[DataType] | None) -> None:
+         table, where = stmt.table, stmt.where
+diff --git a/toydb/sql/execution/privileges.py b/toydb/sql/execution/privileges.py
+index a827322..e806d3b 100644
+--- a/toydb/sql/execution/privileges.py
++++ b/toydb/sql/execution/privileges.py
+@@ -128,6 +128,10 @@ def accesses(
+                 add(name, AccessKind.Read)
+     elif isinstance(statement, (Stmt.Insert, Stmt.Import)):
+         add(statement.table, AccessKind.Insert)
++        if isinstance(statement, Stmt.Insert) and statement.query is not None:
++            for name in dependencies(statement.query):
++                if not is_system_table(catalog, name):
++                    add(name, AccessKind.Read)
+     elif isinstance(statement, Stmt.Update):
+         add(statement.table, AccessKind.Update)
+     elif isinstance(statement, Stmt.Delete):
+diff --git a/toydb/sql/execution/session.py b/toydb/sql/execution/session.py
+index 0329211..f4fc239 100644
+--- a/toydb/sql/execution/session.py
++++ b/toydb/sql/execution/session.py
+@@ -180,7 +180,7 @@ class Session(Generic[T]):
+             result = StatementResult.try_from(
+                 Plan.build(statement, txn).optimize().execute(txn, self.user, self)
+             )
+-            if isinstance(result, StatementResult.CreateTable):
++            if isinstance(result, StatementResult.CreateTable) and result.created:
+                 self.set_owner(txn, result.name)
+             return result
+ 
+@@ -236,7 +236,7 @@ class Session(Generic[T]):
+         def execute_profiled(txn: T) -> list[Row]:
+             plan = Plan.build(inner, txn).optimize()
+             result, rows = profile_rows(txn, plan, self.user, self)
+-            if isinstance(result, ExecutionResult.CreateTable):
++            if isinstance(result, ExecutionResult.CreateTable) and result.created:
+                 self.set_owner(txn, result.name)
+             return rows
+ 
+@@ -370,7 +370,7 @@ class Session(Generic[T]):
+             result = StatementResult.try_from(
+                 prepared.plan(txn, bound, arguments).execute(txn, self.user, self)
+             )
+-            if isinstance(result, StatementResult.CreateTable):
++            if isinstance(result, StatementResult.CreateTable) and result.created:
+                 self.set_owner(txn, result.name)
+             return result
+ 
+@@ -744,7 +744,9 @@ class StatementResult(encoding.Value, ABC):
+     def try_from(result: ExecutionResult) -> "StatementResult":
+         """Converts an execution result into a statement result."""
+         if isinstance(result, ExecutionResult.CreateTable):
+-            return CreateTable(result.name)
++            created = CreateTable(result.name)
++            created.created = result.created
++            return created
+         elif isinstance(result, ExecutionResult.DropTable):
+             return DropTable(result.name, result.existed)
+         elif isinstance(result, ExecutionResult.Delete):
+@@ -1003,6 +1005,7 @@ class Explain(StatementResult):
+ @dataclass
+ class CreateTable(StatementResult):
+     name: str
++    created = True  # plain attribute, not a field: False if the table already existed
+ 
+ 
+ @dataclass
+diff --git a/toydb/sql/execution/system.py b/toydb/sql/execution/system.py
+index f9a88c6..5f2ffd5 100644
+--- a/toydb/sql/execution/system.py
++++ b/toydb/sql/execution/system.py
+@@ -209,12 +209,18 @@ OPERATOR_KEYWORDS: frozenset[Keyword] = frozenset(
+ """The keywords of the operators of the precedence table."""
+ 
+ FUNCTIONS: list[tuple[str, str, int]] = [
++    ("abs", "scalar", 1),
+     ("avg", "aggregate", 1),
++    ("bool_and", "aggregate", 1),
++    ("bool_or", "aggregate", 1),
+     ("count", "aggregate", 1),
++    ("length", "scalar", 1),
++    ("lower", "scalar", 1),
+     ("max", "aggregate", 1),
+     ("min", "aggregate", 1),
+     ("sqrt", "scalar", 1),
+     ("sum", "aggregate", 1),
++    ("upper", "scalar", 1),
+ ]
+ """The functions and aggregate functions that expressions can call, with
+ their kind and number of arguments."""
+diff --git a/toydb/sql/parser/ast.py b/toydb/sql/parser/ast.py
+index 1cc3adc..56224c6 100644
+--- a/toydb/sql/parser/ast.py
++++ b/toydb/sql/parser/ast.py
+@@ -131,6 +131,14 @@ class CreateTable(Statement):
+     """Column specifications."""
+     checks: list["Check"]
+     """The table's CHECK constraints, in the order written."""
++    if_not_exists: bool = False
++    """Whether IF NOT EXISTS was given."""
++
++    def fmt_debug(self, pretty: bool = False) -> str:
++        pairs = [("name", self.name), ("columns", self.columns), ("checks", self.checks)]
++        if self.if_not_exists:
++            pairs.append(("if_not_exists", self.if_not_exists))
++        return debug_struct("CreateTable", pairs, pretty)
+ 
+     def items(self) -> list["Column | Check"]:
+         """Returns the column specifications and table constraints, in the
+@@ -185,6 +193,18 @@ class Insert(Statement):
+     """Columns to insert values into. If None, all columns are used."""
+     values: list[list["Expression"]]
+     """Row values to insert."""
++    query: "Select | None" = None
++    """The SELECT statement that returns the rows to insert, instead of values."""
++
++    def fmt_debug(self, pretty: bool = False) -> str:
++        pairs: list[tuple[str, object]] = [
++            ("table", self.table),
++            ("columns", Raw(debug_option(self.columns, pretty))),
++            ("values", self.values),
++        ]
++        if self.query is not None:
++            pairs.append(("query", self.query))
++        return debug_struct("Insert", pairs, pretty)
+ 
+ 
+ @dataclass(repr=False)
+@@ -1218,7 +1238,10 @@ def _exprs_delete(stmt: Statement) -> list[Expression]:
+ 
+ 
+ def _exprs_insert(stmt: Statement) -> list[Expression]:
+-    return [expr for row in stmt.values for expr in row]
++    exprs = [expr for row in stmt.values for expr in row]
++    if stmt.query is not None:
++        exprs += _exprs_select(stmt.query)
++    return exprs
+ 
+ 
+ def _exprs_update(stmt: Statement) -> list[Expression]:
+diff --git a/toydb/sql/parser/format.py b/toydb/sql/parser/format.py
+index 181bd96..75fbd3d 100644
+--- a/toydb/sql/parser/format.py
++++ b/toydb/sql/parser/format.py
+@@ -319,7 +319,8 @@ class _StatementWriter:
+         return ["EXPLAIN (ANALYZE)" if stmt.analyze else "EXPLAIN", *self.visit(stmt.statement)]
+ 
+     def visit_create_table(self, stmt) -> list[str]:
+-        lines = [f"CREATE TABLE {format_name(stmt.name)} ("]
++        prefix = "IF NOT EXISTS " if stmt.if_not_exists else ""
++        lines = [f"CREATE TABLE {prefix}{format_name(stmt.name)} ("]
+         lines += format_list([format_table_item(item) for item in stmt.items()])
+         return [*lines, ")"]
+ 
+@@ -333,6 +334,8 @@ class _StatementWriter:
+         line = f"INSERT INTO {format_name(stmt.table)}"
+         if stmt.columns is not None:
+             line += f" ({', '.join(map(format_name, stmt.columns))})"
++        if stmt.query is not None:
++            return [line, *self.visit(stmt.query)]
+         rows = [f"({format_exprs(row)})" for row in stmt.values]
+         return [f"{line} VALUES", *format_list(rows)]
+ 
+diff --git a/toydb/sql/parser/parser.py b/toydb/sql/parser/parser.py
+index 5cdd26e..0adb391 100644
+--- a/toydb/sql/parser/parser.py
++++ b/toydb/sql/parser/parser.py
+@@ -48,9 +48,20 @@ class Peekable[T]:
+             raise item
+         return item
+ 
++    def peek2(self) -> T | None:
++        """Returns the item after the next one without consuming anything, or
++        None if exhausted or if fetching it fails (the error stays cached)."""
++        self.peek()
++        if len(self.peeked) < 2:
++            if self.peeked[0] is None:
++                return None
++            self.peeked.append(self._fetch())
++        item = self.peeked[1]
++        return None if isinstance(item, Error) else item
++
+     def next(self) -> T | None:
+         """Consumes and returns the next item, or None if exhausted."""
+-        item = self.peeked.pop() if self.peeked else self._fetch()
++        item = self.peeked.pop(0) if self.peeked else self._fetch()
+         if isinstance(item, Error):
+             raise item
+         return item
+@@ -373,6 +384,11 @@ class Parser:
+ 
+     def parse_create_table(self) -> ast.Statement:
+         """Parses a CREATE TABLE statement, after CREATE TABLE."""
++        if_not_exists = False
++        if self.next_is(Keyword.If):
++            self.expect(Keyword.Not)
++            self.expect(Keyword.Exists)
++            if_not_exists = True
+         name = self.next_ident()
+         self.expect(Token.OpenParen())
+         columns: list[ast.Column] = []
+@@ -385,7 +401,9 @@ class Parser:
+             if not self.next_is(Token.Comma()):
+                 break
+         self.expect(Token.CloseParen())
+-        return ast.Statement.CreateTable(name=name, columns=columns, checks=checks)
++        return ast.Statement.CreateTable(
++            name=name, columns=columns, checks=checks, if_not_exists=if_not_exists
++        )
+ 
+     def parse_table_check(self, position: int) -> ast.Check | None:
+         """Parses a table constraint ([CONSTRAINT name] CHECK (condition)) of a
+@@ -511,6 +529,10 @@ class Parser:
+                     break
+             self.expect(Token.CloseParen())
+ 
++        if self.peek() == Token.Keyword(Keyword.Select):
++            query = self.parse_select()
++            return ast.Statement.Insert(table=table, columns=columns, values=[], query=query)
++
+         self.expect(Keyword.Values)
+ 
+         values: list[list[ast.Expression]] = []
+@@ -1145,6 +1167,14 @@ class Parser:
+                     return None
+             return operator if operator.precedence() >= min_precedence else None
+ 
++        if (
++            self.peek() == Token.Keyword(Keyword.Not)
++            and self.lexer.peek2() == Token.Keyword(Keyword.Like)
++            and InfixOperator.NotLike.precedence() >= min_precedence
++        ):
++            self.next()
++            self.next()
++            return InfixOperator.NotLike
+         return self.next_if_map(infix)
+ 
+     def parse_postfix_operator_at(self, min_precedence: "Precedence") -> "PostfixOperator | None":
+@@ -1262,6 +1292,7 @@ class InfixOperator(enum.Enum):
+     LessThan = enum.auto()  # a < b
+     LessThanOrEqual = enum.auto()  # a <= b
+     Like = enum.auto()  # a LIKE b
++    NotLike = enum.auto()  # a NOT LIKE b
+     Multiply = enum.auto()  # a * b
+     NotEqual = enum.auto()  # a != b
+     Or = enum.auto()  # a OR b
+@@ -1280,7 +1311,7 @@ class InfixOperator(enum.Enum):
+             case InfixOperator.And:
+                 return 2
+             # PrefixOperator.Not => 3
+-            case InfixOperator.Equal | InfixOperator.NotEqual | InfixOperator.Like:
++            case InfixOperator.Equal | InfixOperator.NotEqual | InfixOperator.Like | InfixOperator.NotLike:
+                 return 4  # also PostfixOperator.Is
+             case (
+                 InfixOperator.GreaterThan
+@@ -1306,6 +1337,9 @@ class InfixOperator(enum.Enum):
+ 
+     def into_expression(self, lhs: ast.Expression, rhs: ast.Expression) -> ast.Expression:
+         """Builds an AST expression for the infix operator."""
++        if self is InfixOperator.NotLike:
++            like = ast.Expression.from_operator(AstOp.Like(lhs, rhs))
++            return ast.Expression.from_operator(AstOp.Not(like))
+         op: ast.Operator = _INFIX_OPS[_snake(self.name)](lhs, rhs)
+         return ast.Expression.from_operator(op)
+ 
+diff --git a/toydb/sql/planner/describe.py b/toydb/sql/planner/describe.py
+index b0afb73..46f6189 100644
+--- a/toydb/sql/planner/describe.py
++++ b/toydb/sql/planner/describe.py
+@@ -204,6 +204,8 @@ def aggregate_type(aggregate: Aggregate, source: Node) -> DataType | None:
+     elif isinstance(aggregate, (Aggregate.Average, Aggregate.Sum)):
+         dt = expression_type(aggregate.expression, source)
+         return dt if dt in (DataType.Integer, DataType.Float) else None
++    elif isinstance(aggregate, (Aggregate.BoolAnd, Aggregate.BoolOr)):
++        return DataType.Boolean
+     elif isinstance(aggregate, (Aggregate.Max, Aggregate.Min)):
+         return expression_type(aggregate.expression, source)
+     return None
+@@ -216,6 +218,8 @@ def aggregate_nullable(aggregate: Aggregate) -> bool:
+             return False
+         case Aggregate.Average() | Aggregate.Max() | Aggregate.Min() | Aggregate.Sum():
+             return True
++        case Aggregate.BoolAnd() | Aggregate.BoolOr():
++            return True
+         case _:
+             panic(f"unknown aggregate {aggregate!r}")
+ 
+@@ -312,6 +316,14 @@ def _square_root_type(expr: Expression, node: Node) -> DataType | None:
+     return DataType.Float if may_return(expr.expr, numbers, node) else None
+ 
+ 
++def _length_type(expr: Expression, node: Node) -> DataType | None:
++    return DataType.Integer if may_return(expr.expr, [DataType.String], node) else None
++
++
++def _string_type(expr: Expression, node: Node) -> DataType | None:
++    return DataType.String if may_return(expr.expr, [DataType.String], node) else None
++
++
+ _EXPRESSION_TYPERS: dict[str, Callable[[Any, Node], DataType | None]] = {
+     "constant": _constant_type,
+     "column": _column_type,
+@@ -336,6 +348,10 @@ _EXPRESSION_TYPERS: dict[str, Callable[[Any, Node], DataType | None]] = {
+     "identity": _signed_type,
+     "negate": _signed_type,
+     "squareroot": _square_root_type,
++    "abs": _signed_type,
++    "length": _length_type,
++    "upper": _string_type,
++    "lower": _string_type,
+ }
+ 
+ 
+@@ -402,7 +418,7 @@ _BINARY_OPERATORS = (
+     E.Remainder,
+     E.Subtract,
+ )
+-_UNARY_OPERATORS = (E.Factorial, E.Identity, E.Is, E.Negate, E.Not, E.SquareRoot)
++_UNARY_OPERATORS = (E.Factorial, E.Identity, E.Is, E.Negate, E.Not, E.SquareRoot, E.Abs, E.Length, E.Upper, E.Lower)
+ 
+ 
+ def is_nullable(expr: Expression, node: Node) -> bool:
+diff --git a/toydb/sql/planner/optimizer.py b/toydb/sql/planner/optimizer.py
+index 4b77ab5..2d344cd 100644
+--- a/toydb/sql/planner/optimizer.py
++++ b/toydb/sql/planner/optimizer.py
+@@ -3,6 +3,7 @@
+ Mirrors `src/sql/planner/optimizer.rs`.
+ """
+ 
++import math
+ from abc import ABC, abstractmethod
+ 
+ from toydb.sql.planner.plan import Node
+@@ -223,6 +224,25 @@ class FilterPushdown(Optimizer):
+         return Node.NestedLoopJoin(left, right, Expression.and_vec(predicate), outer)
+ 
+ 
++def _distinct(values: list[Value]) -> list[Value]:
++    """Removes repeated values, keeping the first occurrence of each. NULLs are
++    equal, NaNs are equal, and -0.0 equals 0.0."""
++    seen: set[tuple] = set()
++    result: list[Value] = []
++    for value in values:
++        if isinstance(value, Value.Float):
++            f = value.value
++            key: tuple = ("float", "nan" if math.isnan(f) else f + 0.0)
++        elif isinstance(value, Value.Null):
++            key = ("null",)
++        else:
++            key = (type(value).__name__, getattr(value, "value", None))
++        if key not in seen:
++            seen.add(key)
++            result.append(value)
++    return result
++
++
+ class IndexLookup(Optimizer):
+     """Uses a primary key or secondary index lookup where possible."""
+ 
+@@ -256,7 +276,7 @@ class IndexLookup(Optimizer):
+             return node
+ 
+         # Extract the lookup values and expression from the cnf list.
+-        values = cnf.pop(i).into_column_values(column)
++        values = _distinct(cnf.pop(i).into_column_values(column))
+ 
+         # Build the primary key or secondary index lookup node.
+         if column == table.primary_key:
+diff --git a/toydb/sql/planner/plan.py b/toydb/sql/planner/plan.py
+index 82d3c4b..8f08fc4 100644
+--- a/toydb/sql/planner/plan.py
++++ b/toydb/sql/planner/plan.py
+@@ -179,6 +179,8 @@ class CreateTable(Plan):
+     checks: list[tuple[str | None, str]]
+     """The table's CHECK constraints: their names, if given, and their
+     conditions as canonical text."""
++    if_not_exists: bool = False
++    """Whether to do nothing if the table already exists."""
+ 
+ 
+ @dataclass(frozen=True)
+@@ -1044,6 +1046,8 @@ class Aggregate(ABC):
+     """An aggregate function."""
+ 
+     Average: ClassVar[type["Average"]]
++    BoolAnd: ClassVar[type["BoolAnd"]]
++    BoolOr: ClassVar[type["BoolOr"]]
+     Count: ClassVar[type["Count"]]
+     Max: ClassVar[type["Max"]]
+     Min: ClassVar[type["Min"]]
+@@ -1058,7 +1062,15 @@ class Aggregate(ABC):
+     def expr(self) -> Expression:
+         """Returns the inner expression."""
+         match self:
+-            case Average(expr) | Count(expr) | Max(expr) | Min(expr) | Sum(expr):
++            case (
++                Average(expr)
++                | Count(expr)
++                | Max(expr)
++                | Min(expr)
++                | Sum(expr)
++                | BoolAnd(expr)
++                | BoolOr(expr)
++            ):
+                 return expr
+             case _:
+                 panic(f"unknown aggregate {self!r}")
+@@ -1102,7 +1114,25 @@ class Sum(Aggregate):
+     expression: Expression
+ 
+ 
+-_AGGREGATES: tuple[type[Average | Count | Max | Min | Sum], ...] = (Average, Count, Max, Min, Sum)
++@dataclass(frozen=True)
++class BoolAnd(Aggregate):
++    expression: Expression
++
++
++@dataclass(frozen=True)
++class BoolOr(Aggregate):
++    expression: Expression
++
++
++_AGGREGATES: tuple[type[Average | Count | Max | Min | Sum | BoolAnd | BoolOr], ...] = (
++    Average,
++    Count,
++    Max,
++    Min,
++    Sum,
++    BoolAnd,
++    BoolOr,
++)
+ """The aggregate variants, in Rust declaration order (for serialization)."""
+ 
+ Aggregate.Average = Average
+@@ -1110,6 +1140,8 @@ Aggregate.Count = Count
+ Aggregate.Max = Max
+ Aggregate.Min = Min
+ Aggregate.Sum = Sum
++Aggregate.BoolAnd = BoolAnd
++Aggregate.BoolOr = BoolOr
+ 
+ _AGGREGATE_FN_NAMES = {
+     "average": "avg",
+@@ -1117,6 +1149,8 @@ _AGGREGATE_FN_NAMES = {
+     "max": "max",
+     "min": "min",
+     "sum": "sum",
++    "bool_and": "bool_and",
++    "bool_or": "bool_or",
+ }
+ 
+ 
+diff --git a/toydb/sql/planner/planner.py b/toydb/sql/planner/planner.py
+index 97335ea..03a8f23 100644
+--- a/toydb/sql/planner/planner.py
++++ b/toydb/sql/planner/planner.py
+@@ -43,14 +43,16 @@ class Planner:
+             # The CHECK constraints are stored as written, so they are
+             # taken from the statement before desugaring.
+             assert isinstance(statement, ast.Statement.CreateTable)
+-            return self.build_create_table(stmt.name, stmt.columns, statement.constraints())
++            return self.build_create_table(
++                stmt.name, stmt.columns, statement.constraints(), stmt.if_not_exists
++            )
+         elif isinstance(stmt, ast.Statement.DropTable):
+             return self.build_drop_table(stmt.name, stmt.if_exists)
+ 
+         elif isinstance(stmt, ast.Statement.Delete):
+             return self.build_delete(stmt.table, stmt.where)
+         elif isinstance(stmt, ast.Statement.Insert):
+-            return self.build_insert(stmt.table, stmt.columns, stmt.values)
++            return self.build_insert(stmt.table, stmt.columns, stmt.values, stmt.query)
+         elif isinstance(stmt, ast.Statement.Update):
+             return self.build_update(stmt.table, stmt.set, stmt.where)
+         elif isinstance(stmt, ast.Statement.Select):
+@@ -121,9 +123,11 @@ class Planner:
+                 return replace(statement, columns=columns, checks=checks)
+             case ast.Statement.Delete(where=where):
+                 return replace(statement, where=xform(where))
+-            case ast.Statement.Insert(values=values):
++            case ast.Statement.Insert(values=values, query=query):
+                 rows = [[f(expr) for expr in row] for row in values]
+-                return replace(statement, values=rows)
++                if query is not None:
++                    query = Planner.transform_expressions(query, f)
++                return replace(statement, values=rows, query=query)
+             case ast.Statement.Update(set=set, where=where):
+                 set = {column: xform(expr) for column, expr in set.items()}
+                 return replace(statement, set=set, where=xform(where))
+@@ -147,6 +151,7 @@ class Planner:
+         name: str,
+         columns: list[ast.Column],
+         checks: list[tuple[str | None, ast.Expression]],
++        if_not_exists: bool = False,
+     ) -> Plan:
+         """Builds a CREATE TABLE plan."""
+         # Most schema validation happens during execution via Table.validate().
+@@ -181,6 +186,7 @@ class Planner:
+         return Plan.CreateTable(
+             schema=schema,
+             checks=[(check_name, format_expr(condition)) for check_name, condition in checks],
++            if_not_exists=if_not_exists,
+         )
+ 
+     def build_drop_table(self, name: str, if_exists: bool) -> Plan:
+@@ -203,6 +209,7 @@ class Planner:
+         table_name: str,
+         columns: list[str] | None,
+         values: list[list[ast.Expression]],
++        query: ast.Select | None = None,
+     ) -> Plan:
+         """Builds an INSERT plan."""
+         table = self.catalog.must_get_table(table_name)
+@@ -216,6 +223,19 @@ class Planner:
+                 if cindex in column_map:
+                     raise errinput(f"column {name} given multiple times")
+                 column_map[cindex] = vindex
++        if query is not None:
++            select = self.build_select(
++                query.select,
++                query.from_,
++                query.where,
++                query.group_by,
++                query.having,
++                query.order_by,
++                query.offset,
++                query.limit,
++            )
++            assert isinstance(select, Plan.Select)
++            return Plan.Insert(table=table, column_map=column_map, source=select.root)
+         scope = Scope()
+         rows = [[self.build_expression(expr, scope) for expr in exprs] for exprs in values]
+         return Plan.Insert(table=table, column_map=column_map, source=Node.Values(rows=rows))
+@@ -531,6 +551,10 @@ class Planner:
+                 return Aggregate.Max(argument)
+             case "sum":
+                 return Aggregate.Sum(argument)
++            case "bool_and":
++                return Aggregate.BoolAnd(argument)
++            case "bool_or":
++                return Aggregate.BoolOr(argument)
+             case _:
+                 raise errinput(f"unknown aggregate function {name}")
+ 
+@@ -538,7 +562,7 @@ class Planner:
+     def is_aggregate_function(expr: ast.Expression) -> bool:
+         """Checks whether a given AST expression is an aggregate function."""
+         if isinstance(expr, ast.Expression.Function):
+-            return expr.name in ("avg", "count", "max", "min", "sum")
++            return expr.name in ("avg", "count", "max", "min", "sum", "bool_and", "bool_or")
+         return False
+ 
+     @staticmethod
+@@ -642,6 +666,14 @@ class Planner:
+                 # NB: aggregate functions are processed above.
+                 case ("sqrt", 1):
+                     return Expression.SquareRoot(build(expr.args[0]))
++                case ("abs", 1):
++                    return Expression.Abs(build(expr.args[0]))
++                case ("length", 1):
++                    return Expression.Length(build(expr.args[0]))
++                case ("upper", 1):
++                    return Expression.Upper(build(expr.args[0]))
++                case ("lower", 1):
++                    return Expression.Lower(build(expr.args[0]))
+                 case (name, n):
+                     raise errinput(f"unknown function {name} with {n} arguments")
+         elif isinstance(expr, ast.Expression.Operator):
+diff --git a/toydb/sql/types/expression.py b/toydb/sql/types/expression.py
+index e70a4b1..d216125 100644
+--- a/toydb/sql/types/expression.py
++++ b/toydb/sql/types/expression.py
+@@ -53,6 +53,10 @@ class Expression(ABC):
+     SquareRoot: ClassVar[type["SquareRoot"]]
+     Subtract: ClassVar[type["Subtract"]]
+     Like: ClassVar[type["Like"]]
++    Abs: ClassVar[type["Abs"]]
++    Length: ClassVar[type["Length"]]
++    Upper: ClassVar[type["Upper"]]
++    Lower: ClassVar[type["Lower"]]
+ 
+     def __str__(self) -> str:
+         """NB: this can't look up column labels, and will print numeric column
+@@ -106,7 +110,7 @@ class Expression(ABC):
+             return Column(deserializer.deserialize_u64())
+         if variant is Is:
+             return Is(Expression.deserialize(deserializer), Value.deserialize(deserializer))
+-        if variant in (Not, Factorial, Identity, Negate, SquareRoot):
++        if variant in (Not, Factorial, Identity, Negate, SquareRoot, Abs, Length, Upper, Lower):
+             return variant(Expression.deserialize(deserializer))  # type: ignore[call-arg]
+         lhs = Expression.deserialize(deserializer)
+         rhs = Expression.deserialize(deserializer)
+@@ -155,6 +159,10 @@ class Expression(ABC):
+                 | Negate(expr)
+                 | Not(expr)
+                 | SquareRoot(expr)
++                | Abs(expr)
++                | Length(expr)
++                | Upper(expr)
++                | Lower(expr)
+             ):
+                 return expr.walk(visitor)
+ 
+@@ -478,6 +486,34 @@ class Like(Expression):
+     rhs: Expression
+ 
+ 
++@dataclass(frozen=True, repr=False)
++class Abs(Expression):
++    """abs(a): the absolute value of a number."""
++
++    expr: Expression
++
++
++@dataclass(frozen=True, repr=False)
++class Length(Expression):
++    """length(a): the number of characters in a string."""
++
++    expr: Expression
++
++
++@dataclass(frozen=True, repr=False)
++class Upper(Expression):
++    """upper(a): converts a string to upper case."""
++
++    expr: Expression
++
++
++@dataclass(frozen=True, repr=False)
++class Lower(Expression):
++    """lower(a): converts a string to lower case."""
++
++    expr: Expression
++
++
+ # The variants in Rust declaration order, which determines their encoding.
+ _VARIANTS: tuple[type[Expression], ...] = (
+     Constant,
+@@ -500,12 +536,16 @@ _VARIANTS: tuple[type[Expression], ...] = (
+     SquareRoot,
+     Subtract,
+     Like,
++    Abs,
++    Length,
++    Upper,
++    Lower,
+ )
+ 
+ for _variant in _VARIANTS:
+     setattr(Expression, _variant.__name__, _variant)
+ 
+-_SER_UNARY = (Not, Factorial, Identity, Negate, SquareRoot)
++_SER_UNARY = (Not, Factorial, Identity, Negate, SquareRoot, Abs, Length, Upper, Lower)
+ _SER_BINARY = (
+     And,
+     Or,
+@@ -604,12 +644,20 @@ _UNARY_FORMATS = {
+     "identity": "{}",
+     "negate": "-{}",
+     "squareroot": "sqrt({})",
++    "abs": "abs({})",
++    "length": "length({})",
++    "upper": "upper({})",
++    "lower": "lower({})",
+ }
+ 
+ _PRECEDENCE: dict[str, int] = {
+     "column": 11,
+     "constant": 11,
+     "squareroot": 11,
++    "abs": 11,
++    "length": 11,
++    "upper": 11,
++    "lower": 11,
+     "identity": 10,
+     "negate": 10,
+     "factorial": 9,
+@@ -659,6 +707,10 @@ _REBUILD: dict[str, Callable[..., Expression]] = {
+     "or": _rebuild_binary,
+     "remainder": _rebuild_binary,
+     "squareroot": _rebuild_unary,
++    "abs": _rebuild_unary,
++    "length": _rebuild_unary,
++    "upper": _rebuild_unary,
++    "lower": _rebuild_unary,
+     "subtract": _rebuild_binary,
+     "factorial": _rebuild_unary,
+     "identity": _rebuild_unary,
+@@ -870,6 +922,46 @@ def _eval_square_root(expr, row: Row | None) -> Value:
+     raise errinput(f"can't take square root of {value}")
+ 
+ 
++def _eval_abs(expr, row: Row | None) -> Value:
++    value = expr.expr.evaluate(row)
++    if isinstance(value, Integer):
++        if value.value == I64_MIN:
++            raise errinput("integer overflow")
++        return Integer(abs(value.value))
++    if isinstance(value, Float):
++        return Float(abs(value.value))
++    if isinstance(value, Null):
++        return Null()
++    raise errinput(f"can't take absolute value of {value}")
++
++
++def _eval_length(expr, row: Row | None) -> Value:
++    value = expr.expr.evaluate(row)
++    if isinstance(value, String):
++        return Integer(len(value.value))
++    if isinstance(value, Null):
++        return Null()
++    raise errinput(f"can't take length of {value}")
++
++
++def _eval_upper(expr, row: Row | None) -> Value:
++    value = expr.expr.evaluate(row)
++    if isinstance(value, String):
++        return String(value.value.upper())
++    if isinstance(value, Null):
++        return Null()
++    raise errinput(f"can't uppercase {value}")
++
++
++def _eval_lower(expr, row: Row | None) -> Value:
++    value = expr.expr.evaluate(row)
++    if isinstance(value, String):
++        return String(value.value.lower())
++    if isinstance(value, Null):
++        return Null()
++    raise errinput(f"can't lowercase {value}")
++
++
+ def _eval_subtract(expr, row: Row | None) -> Value:
+     return expr.lhs.evaluate(row).checked_sub(expr.rhs.evaluate(row))
+ 
+@@ -910,6 +1002,10 @@ _EVALUATORS: dict[str, Callable[..., Value]] = {
+     "negate": _eval_negate,
+     "remainder": _eval_remainder,
+     "squareroot": _eval_square_root,
++    "abs": _eval_abs,
++    "length": _eval_length,
++    "upper": _eval_upper,
++    "lower": _eval_lower,
+     "subtract": _eval_subtract,
+     "like": _eval_like,
+ }
+diff --git a/tests/e2e/scripts/task/mine b/tests/e2e/scripts/task/mine
+new file mode 100644
+index 0000000..365b3bf
+--- /dev/null
++++ b/tests/e2e/scripts/task/mine
+@@ -0,0 +1,14 @@
++cluster nodes=3
++---
++ok
++
++c1:> CREATE TABLE IF NOT EXISTS s (id INT PRIMARY KEY, n STRING)
++c1:> CREATE TABLE IF NOT EXISTS s (id INT PRIMARY KEY, n STRING)
++c1:> INSERT INTO s VALUES (1, 'Ab'), (2, 'cD')
++c2:> CREATE TABLE IF NOT EXISTS d (id INT PRIMARY KEY, n STRING)
++c2:> INSERT INTO d SELECT id, UPPER(n) FROM s WHERE n NOT LIKE 'c%'
++c3:> SELECT id, LOWER(n), LENGTH(n) FROM d WHERE id = 1 OR id = 1
++c3:> SELECT BOOL_AND(id > 0), BOOL_OR(id > 1) FROM s
++---
++c3: 1, 'ab', 2
++c3: TRUE, TRUE
+diff --git a/tests/sql/testscripts/task/mine b/tests/sql/testscripts/task/mine
+new file mode 100644
+index 0000000..b21eb6a
+--- /dev/null
++++ b/tests/sql/testscripts/task/mine
+@@ -0,0 +1,234 @@
++> CREATE TABLE t (id INT PRIMARY KEY, s STRING, v STRING INDEX, f FLOAT INDEX, n INT, b BOOLEAN)
++> INSERT INTO t VALUES (1,'abc','a',-1.5,-3,TRUE),(2,'xyz','c',0.0,NULL,FALSE),(3,NULL,'a',2.5,4,NULL)
++---
++ok
++
++[plan]> SELECT id FROM t WHERE s NOT LIKE 'a%'
++---
++Projection: t.id
++└─ Scan: t (NOT t.s LIKE 'a%')
++2
++
++> SELECT 'abc' NOT LIKE 'a%', 'abc' NOT LIKE 'b%', NULL NOT LIKE 'a', 'x' NOT LIKE 'y' IS NULL, 'b' NOT LIKE 'a' = TRUE, 'a' not like 'b'
++---
++FALSE, TRUE, NULL, FALSE, TRUE, TRUE
++
++!> SELECT 'a' = 'a' NOT LIKE 'b'
++---
++Error: invalid input: can't LIKE TRUE and 'b'
++
++!> SELECT 'a' NOT NOT LIKE 'b'
++---
++Error: invalid input: unexpected token NOT
++
++!> SELECT 'a' NOT LIKE
++---
++Error: invalid input: unexpected end of input
++
++!> SELECT 1 NOT 2
++---
++Error: invalid input: unexpected token NOT
++
++!> SELECT NOT LIKE 'a'
++---
++Error: invalid input: expected expression atom, found LIKE
++
++!> SELECT 1 NOT LIKE 'a'
++---
++Error: invalid input: can't LIKE 1 and 'a'
++
++> CREATE TABLE d (id INT PRIMARY KEY, n INT DEFAULT 1 NOT NULL, b BOOLEAN DEFAULT 'abc' NOT LIKE 'a%' NOT NULL, c BOOLEAN DEFAULT 'abc' NOT LIKE 'x%' NULL)
++---
++ok
++
++schema d
++---
++CREATE TABLE d (
++  id INTEGER PRIMARY KEY,
++  n INTEGER NOT NULL DEFAULT 1,
++  b BOOLEAN NOT NULL DEFAULT FALSE,
++  c BOOLEAN DEFAULT TRUE
++)
++
++> SELECT ABS(-5), ABS(-2.5), ABS(-0.0), ABS(-INFINITY), ABS(NAN), LENGTH('héllo'), LENGTH('👋👋'), UPPER('straße'), LOWER('ÅNGSTRÖM'), ABS(NULL), upper(NULL)
++---
++5, 2.5, 0.0, inf, NaN, 5, 2, 'STRASSE', 'ångström', NULL, NULL
++
++!> SELECT ABS(-9223372036854775807 - 1)
++---
++Error: invalid input: integer overflow
++
++!> SELECT ABS('a')
++---
++Error: invalid input: can't take absolute value of 'a'
++
++!> SELECT LENGTH(2.5)
++---
++Error: invalid input: can't take length of 2.5
++
++!> SELECT ABS(1, 2)
++---
++Error: invalid input: unknown function abs with 2 arguments
++
++!> SELECT LOWER()
++---
++Error: invalid input: unknown function lower with 0 arguments
++
++[plan]> SELECT -abs(id), length(lower(s)) * 2, abs(id + 1) FROM t WHERE LENGTH(s) > ABS(-3)
++---
++Projection: -abs(t.id), length(lower(t.s)) * 2, abs((t.id + 1))
++└─ Scan: t (length(t.s) > 3)
++
++[plan]> SELECT BOOL_AND(b), BOOL_OR(b), COUNT(*) FROM t
++---
++Aggregate: bool_and(t.b), bool_or(t.b), count(TRUE)
++└─ Scan: t
++FALSE, TRUE, 3
++
++> SELECT BOOL_AND(b), BOOL_OR(b), COUNT(*) FROM t WHERE FALSE
++---
++NULL, NULL, 0
++
++> SELECT v, BOOL_AND(id > 0), NOT BOOL_OR(b) FROM t GROUP BY v ORDER BY v
++---
++'a', TRUE, FALSE
++'c', TRUE, TRUE
++
++!> SELECT BOOL_AND(n) FROM t
++---
++Error: invalid input: can't BOOL_AND -3
++
++!> SELECT BOOL_OR(BOOL_AND(b)) FROM t
++---
++Error: invalid input: aggregate functions can't be nested
++
++!> SELECT BOOL_AND(*) FROM t
++---
++Error: invalid input: unsupported use of *
++
++!> SELECT BOOL_AND() FROM t
++---
++Error: invalid input: bool_and takes 1 argument
++
++[plan]> SELECT id FROM t WHERE id = 3 OR id = 1 OR id = 3 OR id = 1
++---
++Projection: t.id
++└─ KeyLookup: t (3, 1)
++3
++1
++
++[plan]> SELECT id FROM t WHERE v = 'a' OR v = 'c' OR v = 'a'
++---
++Projection: t.id
++└─ IndexLookup: t.v ('a', 'c')
++1
++2
++3
++
++[plan]> SELECT id FROM t WHERE f = -0.0 OR f = 0.0
++---
++Projection: t.id
++└─ IndexLookup: t.f (-0.0)
++2
++
++[plan]> DELETE FROM t WHERE id = 3 OR id = 3
++---
++Delete: t
++└─ KeyLookup: t (3)
++
++> CREATE TABLE IF NOT EXISTS t (zzz INT PRIMARY KEY)
++---
++ok
++
++!> CREATE TABLE IF NOT EXISTS u (id INT PRIMARY KEY, v INT DEFAULT 'x')
++---
++Error: invalid input: invalid default type STRING for INTEGER column v
++
++!> SELECT * FROM u
++---
++Error: invalid input: table u does not exist
++
++!> CREATE TABLE t (id INT PRIMARY KEY)
++---
++Error: invalid input: table t already exists
++
++!> CREATE TABLE IF NOT EXISTS t (v INT)
++---
++Error: invalid input: no primary key for table t
++
++!> CREATE TABLE IF EXISTS t (v INT)
++---
++Error: invalid input: expected token NOT, found EXISTS
++
++!> CREATE TABLE IF NOT v (v INT)
++---
++Error: invalid input: expected token EXISTS, found v
++
++> CREATE TABLE dst (id INT PRIMARY KEY, name STRING NOT NULL, score INT UNIQUE)
++> INSERT INTO dst VALUES (1, 'a', 1)
++[plan]> INSERT INTO dst (id, name) SELECT id + 200, s FROM t WHERE s IS NOT NULL ORDER BY n DESC LIMIT 1
++---
++Insert: dst
++└─ Remap: #0, t.s (dropped: t.n)
++   └─ Limit: 1
++      └─ Order: t.n desc
++         └─ Projection: t.id + 200, t.s, t.n
++            └─ Scan: t (NOT t.s IS NULL)
++
++[result]> INSERT INTO dst (id, name) SELECT id + 100, name FROM dst WHERE id < 20 OR id > 100
++---
++Insert { count: 2 }
++
++!> INSERT INTO dst SELECT id, s, n, 1 / (id - 2) FROM t
++---
++Error: invalid input: can't divide by zero
++
++[result]> INSERT INTO dst SELECT id, s, n FROM t WHERE FALSE
++---
++Insert { count: 0 }
++
++!> INSERT INTO dst (SELECT * FROM t)
++---
++Error: invalid input: expected identifier, got SELECT
++
++!> INSERT INTO dst SELECT * FROM t;;
++---
++Error: invalid input: unexpected token ;
++
++!> INSERT INTO dst VALUES (4, 'd', 4) SELECT 1
++---
++Error: invalid input: unexpected token SELECT
++
++> SELECT * FROM dst ORDER BY id
++---
++1, 'a', 1
++101, 'a', NULL
++201, 'abc', NULL
++301, 'abc', NULL
++
++> BEGIN
++> DROP TABLE dst
++---
++ok
++
++[plan]> CREATE TABLE IF NOT EXISTS dst (id INT PRIMARY KEY)
++> SELECT * FROM dst
++> ROLLBACK
++---
++CreateTable: dst
++
++> BEGIN READ ONLY
++---
++ok
++
++> CREATE TABLE IF NOT EXISTS dst (id INT PRIMARY KEY)
++---
++ok
++
++!> CREATE TABLE IF NOT EXISTS nosuch (id INT PRIMARY KEY)
++---
++Error: read-only transaction
++
++> ROLLBACK
++---
++ok

@@ -1,0 +1,636 @@
+diff -ruN -x target -x __pycache__ -x task rust/src/sql/engine/engine.rs refs/alter/rust/src/sql/engine/engine.rs
+--- rust/src/sql/engine/engine.rs	2026-11-16 22:17:29.963901001 +0000
++++ refs/alter/rust/src/sql/engine/engine.rs	2026-11-17 16:54:01.103411014 +0000
+@@ -3,7 +3,7 @@
+ use crate::errinput;
+ use crate::error::Result;
+ use crate::sql::execution::Session;
+-use crate::sql::types::{Expression, Row, Rows, Table, Value};
++use crate::sql::types::{Alteration, Expression, Row, Rows, Table, Value};
+ use crate::storage::mvcc;
+ 
+ /// A SQL engine. This provides low-level CRUD (create, read, update, delete)
+@@ -59,9 +59,13 @@
+ 
+ /// The catalog stores table schema information. It must be implemented for
+ /// Transaction, and is thus fully transactional. For simplicity, it only
+-/// supports creating and dropping tables -- there are no ALTER TABLE schema
+-/// changes, nor CREATE INDEX.
++/// supports creating, dropping and altering tables (adding, dropping and
++/// renaming columns) -- there is no CREATE INDEX.
+ pub trait Catalog {
++    /// Alters a table's columns, rewriting its rows and secondary indexes as
++    /// needed. Errors if the table does not exist or the alteration is invalid,
++    /// in which case nothing is changed.
++    fn alter_table(&self, table: &str, alteration: Alteration) -> Result<()>;
+     /// Creates a new table. Errors if it already exists.
+     fn create_table(&self, table: Table) -> Result<()>;
+     /// Drops a table. Errors if it does not exist, unless if_exists is true.
+diff -ruN -x target -x __pycache__ -x task rust/src/sql/engine/local.rs refs/alter/rust/src/sql/engine/local.rs
+--- rust/src/sql/engine/local.rs	2026-11-16 22:17:29.963901001 +0000
++++ refs/alter/rust/src/sql/engine/local.rs	2026-11-17 17:00:36.927775002 +0000
+@@ -5,17 +5,18 @@
+ use itertools::Itertools as _;
+ use serde::{Deserialize, Serialize};
+ 
+-use super::Catalog;
++use super::{Catalog, Transaction as _};
+ use crate::encoding::{self, Key as _, Value as _};
+-use crate::errinput;
+ use crate::error::Result;
+-use crate::sql::types::{Expression, Row, Rows, Table, Value};
++use crate::sql::types::{Alteration, Column, Expression, Row, Rows, Table, Value};
++use crate::{errdata, errinput};
+ use crate::storage::{self, mvcc};
+ 
+ /// SQL engine keys, using the Keycode order-preserving encoding. For
+ /// simplicity, table and column names are used directly as identifiers, instead
+-/// of e.g. numeric IDs. It is not possible to change table/column names, so
+-/// this is fine, if somewhat inefficient.
++/// of e.g. numeric IDs. It is not possible to change table names, so this is
++/// fine, if somewhat inefficient. Renaming a column (ALTER TABLE ... RENAME
++/// COLUMN) rewrites its index entries under the new column name.
+ ///
+ /// Uses Cow to allow encoding borrowed values but decoding owned values.
+ #[derive(Debug, Deserialize, Serialize)]
+@@ -157,6 +158,129 @@
+         Ok(())
+     }
+ 
++    /// Adds a column at the end of a table (ALTER TABLE ADD COLUMN). Existing
++    /// rows get the column's default value, which is also added to the
++    /// column's secondary index, if any. All checks are done before any writes,
++    /// such that nothing is changed on errors.
++    fn add_column(&self, table: Table, column: Column) -> Result<()> {
++        if table.columns.iter().any(|c| c.name == column.name) {
++            return errinput!("column {} already exists in table {}", column.name, table.name);
++        }
++        let mut altered = table;
++        altered.columns.push(column);
++        altered.validate(self)?;
++        let column = altered.columns.last().expect("no columns");
++
++        // On a non-empty table, the existing rows get the column's default
++        // value, which must be valid for them. These checks are skipped for an
++        // empty table, where later inserts will validate the default.
++        let rows: Vec<Row> = self.scan(&altered.name, None)?.try_collect()?;
++        if rows.is_empty() {
++            return self.txn.set(&Key::Table((&altered.name).into()).encode(), altered.encode());
++        }
++        let Some(default) = &column.default else {
++            return errinput!(
++                "non-empty table {} requires a default value for NOT NULL column {}",
++                altered.name,
++                column.name
++            );
++        };
++        if let Some(target) = &column.references
++            && default != &Value::Null
++            && self.get(target, slice::from_ref(default))?.is_empty()
++        {
++            return errinput!("reference {default} not in table {target}");
++        }
++        if column.unique && !default.is_undefined() && rows.len() > 1 {
++            return errinput!("value {default} already in unique column {}", column.name);
++        }
++
++        // Write the new schema, then the extended rows and index entries.
++        self.txn.set(&Key::Table((&altered.name).into()).encode(), altered.encode())?;
++        let mut ids = BTreeSet::new();
++        for mut row in rows {
++            let id = row[altered.primary_key].clone();
++            row.push(default.clone());
++            self.txn.set(&Key::Row((&altered.name).into(), (&id).into()).encode(), row.encode())?;
++            ids.insert(id);
++        }
++        if column.index {
++            self.set_index(&altered.name, &column.name, default, ids)?;
++        }
++        Ok(())
++    }
++
++    /// Drops a column from a table (ALTER TABLE DROP COLUMN), removing its
++    /// values from all rows along with its secondary index entries, if any.
++    fn drop_column(&self, table: Table, column: &str) -> Result<()> {
++        let Some(index) = table.columns.iter().position(|c| c.name == column) else {
++            return errinput!("unknown column {column} in table {}", table.name);
++        };
++        if index == table.primary_key {
++            return errinput!("can't drop primary key column {column} of table {}", table.name);
++        }
++        let mut altered = table;
++        let dropped = altered.columns.remove(index);
++        if index < altered.primary_key {
++            altered.primary_key -= 1;
++        }
++
++        // Write the new schema.
++        self.txn.set(&Key::Table((&altered.name).into()).encode(), altered.encode())?;
++
++        // Remove the column value from all rows.
++        let rows: Vec<Row> = self.scan(&altered.name, None)?.try_collect()?;
++        for mut row in rows {
++            row.remove(index);
++            let id = &row[altered.primary_key];
++            self.txn.set(&Key::Row((&altered.name).into(), id.into()).encode(), row.encode())?;
++        }
++
++        // Delete any secondary index entries.
++        if dropped.index {
++            let prefix = &KeyPrefix::Index((&altered.name).into(), (&dropped.name).into()).encode();
++            let keys: Vec<_> = self.txn.scan_prefix(prefix).map_ok(|(key, _)| key).try_collect()?;
++            for key in keys {
++                self.txn.delete(&key)?;
++            }
++        }
++        Ok(())
++    }
++
++    /// Renames a table column (ALTER TABLE RENAME COLUMN). Since index entries
++    /// are keyed by column name, any secondary index entries are moved to the
++    /// new name. Row values are unaffected.
++    fn rename_column(&self, table: Table, column: &str, to: String) -> Result<()> {
++        let Some(index) = table.columns.iter().position(|c| c.name == column) else {
++            return errinput!("unknown column {column} in table {}", table.name);
++        };
++        if table.columns.iter().any(|c| c.name == to) {
++            return errinput!("column {to} already exists in table {}", table.name);
++        }
++        let mut altered = table;
++        altered.columns[index].name = to;
++        altered.validate(self)?;
++        let renamed = &altered.columns[index];
++
++        // Write the new schema.
++        self.txn.set(&Key::Table((&altered.name).into()).encode(), altered.encode())?;
++
++        // Move any secondary index entries to the new column name.
++        if renamed.index {
++            let prefix = &KeyPrefix::Index((&altered.name).into(), column.into()).encode();
++            let entries: Vec<_> = self.txn.scan_prefix(prefix).try_collect()?;
++            for (key, ids) in entries {
++                let Key::Index(_, _, value) = Key::decode(&key)? else {
++                    return errdata!("invalid index key {key:?}");
++                };
++                self.txn.delete(&key)?;
++                let key = Key::Index((&altered.name).into(), (&renamed.name).into(), value);
++                self.txn.set(&key.encode(), ids)?;
++            }
++        }
++        Ok(())
++    }
++
+     /// Returns all tables referencing a table, as (table, column index) pairs.
+     /// This includes any references from the table itself.
+     fn table_references(&self, table: &str) -> Result<Vec<(Table, Vec<usize>)>> {
+@@ -338,6 +462,15 @@
+ }
+ 
+ impl<E: storage::Engine> Catalog for Transaction<E> {
++    fn alter_table(&self, table: &str, alteration: Alteration) -> Result<()> {
++        let table = self.must_get_table(table)?;
++        match alteration {
++            Alteration::AddColumn(column) => self.add_column(table, column),
++            Alteration::DropColumn(column) => self.drop_column(table, &column),
++            Alteration::RenameColumn { column, to } => self.rename_column(table, &column, to),
++        }
++    }
++
+     fn create_table(&self, table: Table) -> Result<()> {
+         if self.get_table(&table.name)?.is_some() {
+             return errinput!("table {} already exists", table.name);
+diff -ruN -x target -x __pycache__ -x task rust/src/sql/execution/executor.rs refs/alter/rust/src/sql/execution/executor.rs
+--- rust/src/sql/execution/executor.rs	2026-11-16 22:17:29.968901001 +0000
++++ refs/alter/rust/src/sql/execution/executor.rs	2026-11-17 16:55:06.654735002 +0000
+@@ -70,6 +70,12 @@
+                 ExecutionResult::DropTable { name, existed }
+             }
+ 
++            // ALTER TABLE
++            Plan::AlterTable { name, alteration } => {
++                self.txn.alter_table(&name, alteration)?;
++                ExecutionResult::AlterTable { name }
++            }
++
+             // DELETE
+             Plan::Delete { table, primary_key, source } => {
+                 let source = self.execute_node(source)?;
+@@ -332,6 +338,7 @@
+ pub enum ExecutionResult {
+     CreateTable { name: String },
+     DropTable { name: String, existed: bool },
++    AlterTable { name: String },
+     Delete { count: u64 },
+     Insert { count: u64 },
+     Update { count: u64 },
+diff -ruN -x target -x __pycache__ -x task rust/src/sql/execution/session.rs refs/alter/rust/src/sql/execution/session.rs
+--- rust/src/sql/execution/session.rs	2026-11-16 22:17:55.167901013 +0000
++++ refs/alter/rust/src/sql/execution/session.rs	2026-11-17 16:55:06.654735002 +0000
+@@ -131,6 +131,7 @@
+     Explain(Plan),
+     CreateTable { name: String },
+     DropTable { name: String, existed: bool },
++    AlterTable { name: String },
+     Delete { count: u64 },
+     Insert { count: u64 },
+     Update { count: u64 },
+@@ -148,6 +149,7 @@
+         Ok(match result {
+             ExecutionResult::CreateTable { name } => Self::CreateTable { name },
+             ExecutionResult::DropTable { name, existed } => Self::DropTable { name, existed },
++            ExecutionResult::AlterTable { name } => Self::AlterTable { name },
+             ExecutionResult::Delete { count } => Self::Delete { count },
+             ExecutionResult::Insert { count } => Self::Insert { count },
+             ExecutionResult::Update { count } => Self::Update { count },
+diff -ruN -x target -x __pycache__ -x task rust/src/sql/parser/ast.rs refs/alter/rust/src/sql/parser/ast.rs
+--- rust/src/sql/parser/ast.rs	2026-11-16 22:17:29.969901001 +0000
++++ refs/alter/rust/src/sql/parser/ast.rs	2026-11-17 16:53:40.297411004 +0000
+@@ -37,6 +37,13 @@
+         /// IF EXISTS: if true, don't error if the table doesn't exist.
+         if_exists: bool,
+     },
++    /// ALTER TABLE: alters the columns of an existing table.
++    AlterTable {
++        /// The table to alter.
++        name: String,
++        /// The alteration to make.
++        action: AlterAction,
++    },
+     /// DELETE: deletes rows from a table.
+     Delete {
+         /// The table to delete from.
+@@ -103,7 +110,7 @@
+     },
+ }
+ 
+-/// A CREATE TABLE column definition.
++/// A CREATE TABLE (or ALTER TABLE ADD COLUMN) column definition.
+ #[derive(Debug)]
+ pub struct Column {
+     pub name: String,
+@@ -116,6 +123,22 @@
+     pub references: Option<String>,
+ }
+ 
++/// An ALTER TABLE action.
++#[derive(Debug)]
++pub enum AlterAction {
++    /// ADD [COLUMN]: adds a new column at the end of the table.
++    AddColumn(Column),
++    /// DROP [COLUMN]: drops the given column.
++    DropColumn(String),
++    /// RENAME [COLUMN] ... TO: renames a column.
++    RenameColumn {
++        /// The column to rename.
++        column: String,
++        /// The new column name.
++        to: String,
++    },
++}
++
+ /// JOIN types.
+ #[derive(Debug, PartialEq)]
+ pub enum JoinType {
+diff -ruN -x target -x __pycache__ -x task rust/src/sql/parser/lexer.rs refs/alter/rust/src/sql/parser/lexer.rs
+--- rust/src/sql/parser/lexer.rs	2026-11-16 22:17:29.969901001 +0000
++++ refs/alter/rust/src/sql/parser/lexer.rs	2026-11-17 16:53:21.235817009 +0000
+@@ -86,6 +86,8 @@
+ /// Reserved SQL keywords.
+ #[derive(Clone, Copy, Debug, PartialEq)]
+ pub enum Keyword {
++    Add,
++    Alter,
+     And,
+     As,
+     Asc,
+@@ -93,6 +95,7 @@
+     Bool,
+     Boolean,
+     By,
++    Column,
+     Commit,
+     Create,
+     Cross,
+@@ -135,6 +138,7 @@
+     Primary,
+     Read,
+     References,
++    Rename,
+     Right,
+     Rollback,
+     Select,
+@@ -144,6 +148,7 @@
+     Table,
+     Text,
+     Time,
++    To,
+     Transaction,
+     True,
+     Unique,
+@@ -163,6 +168,8 @@
+         // allocating a string to change the case. Assert this.
+         debug_assert!(value.chars().all(|c| !c.is_uppercase()), "keyword must be lowercase");
+         Ok(match value {
++            "add" => Self::Add,
++            "alter" => Self::Alter,
+             "as" => Self::As,
+             "asc" => Self::Asc,
+             "and" => Self::And,
+@@ -170,6 +177,7 @@
+             "bool" => Self::Bool,
+             "boolean" => Self::Boolean,
+             "by" => Self::By,
++            "column" => Self::Column,
+             "commit" => Self::Commit,
+             "create" => Self::Create,
+             "cross" => Self::Cross,
+@@ -212,6 +220,7 @@
+             "primary" => Self::Primary,
+             "read" => Self::Read,
+             "references" => Self::References,
++            "rename" => Self::Rename,
+             "right" => Self::Right,
+             "rollback" => Self::Rollback,
+             "select" => Self::Select,
+@@ -221,6 +230,7 @@
+             "table" => Self::Table,
+             "text" => Self::Text,
+             "time" => Self::Time,
++            "to" => Self::To,
+             "transaction" => Self::Transaction,
+             "true" => Self::True,
+             "unique" => Self::Unique,
+@@ -238,6 +248,8 @@
+     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+         // Display keywords as uppercase.
+         f.write_str(match self {
++            Self::Add => "ADD",
++            Self::Alter => "ALTER",
+             Self::As => "AS",
+             Self::Asc => "ASC",
+             Self::And => "AND",
+@@ -245,6 +257,7 @@
+             Self::Bool => "BOOL",
+             Self::Boolean => "BOOLEAN",
+             Self::By => "BY",
++            Self::Column => "COLUMN",
+             Self::Commit => "COMMIT",
+             Self::Create => "CREATE",
+             Self::Cross => "CROSS",
+@@ -287,6 +300,7 @@
+             Self::Primary => "PRIMARY",
+             Self::Read => "READ",
+             Self::References => "REFERENCES",
++            Self::Rename => "RENAME",
+             Self::Right => "RIGHT",
+             Self::Rollback => "ROLLBACK",
+             Self::Select => "SELECT",
+@@ -296,6 +310,7 @@
+             Self::Table => "TABLE",
+             Self::Text => "TEXT",
+             Self::Time => "TIME",
++            Self::To => "TO",
+             Self::Transaction => "TRANSACTION",
+             Self::True => "TRUE",
+             Self::Unique => "UNIQUE",
+diff -ruN -x target -x __pycache__ -x task rust/src/sql/parser/parser.rs refs/alter/rust/src/sql/parser/parser.rs
+--- rust/src/sql/parser/parser.rs	2026-11-16 22:17:29.969901001 +0000
++++ refs/alter/rust/src/sql/parser/parser.rs	2026-11-17 17:01:09.076139003 +0000
+@@ -119,6 +119,7 @@
+ 
+             Token::Keyword(Keyword::Create) => self.parse_create_table(),
+             Token::Keyword(Keyword::Drop) => self.parse_drop_table(),
++            Token::Keyword(Keyword::Alter) => self.parse_alter_table(),
+ 
+             Token::Keyword(Keyword::Delete) => self.parse_delete(),
+             Token::Keyword(Keyword::Insert) => self.parse_insert(),
+@@ -194,7 +195,7 @@
+         Ok(ast::Statement::CreateTable { name, columns })
+     }
+ 
+-    /// Parses a CREATE TABLE column definition.
++    /// Parses a CREATE TABLE column definition. Also used for ALTER TABLE ADD.
+     fn parse_create_table_column(&mut self) -> Result<ast::Column> {
+         let name = self.next_ident()?;
+         let datatype = match self.next()? {
+@@ -256,6 +257,32 @@
+         Ok(ast::Statement::DropTable { name, if_exists })
+     }
+ 
++    /// Parses an ALTER TABLE statement.
++    fn parse_alter_table(&mut self) -> Result<ast::Statement> {
++        self.expect(Keyword::Alter.into())?;
++        self.expect(Keyword::Table.into())?;
++        let name = self.next_ident()?;
++        let action = match self.next()? {
++            Token::Keyword(Keyword::Add) => {
++                self.skip(Keyword::Column.into());
++                ast::AlterAction::AddColumn(self.parse_create_table_column()?)
++            }
++            Token::Keyword(Keyword::Drop) => {
++                self.skip(Keyword::Column.into());
++                ast::AlterAction::DropColumn(self.next_ident()?)
++            }
++            Token::Keyword(Keyword::Rename) => {
++                self.skip(Keyword::Column.into());
++                let column = self.next_ident()?;
++                self.expect(Keyword::To.into())?;
++                let to = self.next_ident()?;
++                ast::AlterAction::RenameColumn { column, to }
++            }
++            token => return errinput!("unexpected token {token}"),
++        };
++        Ok(ast::Statement::AlterTable { name, action })
++    }
++
+     /// Parses a DELETE statement.
+     fn parse_delete(&mut self) -> Result<ast::Statement> {
+         self.expect(Keyword::Delete.into())?;
+diff -ruN -x target -x __pycache__ -x task rust/src/sql/planner/plan.rs refs/alter/rust/src/sql/planner/plan.rs
+--- rust/src/sql/planner/plan.rs	2026-11-16 22:17:29.970901001 +0000
++++ refs/alter/rust/src/sql/planner/plan.rs	2026-11-17 16:55:06.654735002 +0000
+@@ -10,7 +10,7 @@
+ use crate::sql::engine::{Catalog, Transaction};
+ use crate::sql::execution::{ExecutionResult, Executor};
+ use crate::sql::parser::ast;
+-use crate::sql::types::{Expression, Label, Table, Value};
++use crate::sql::types::{Alteration, Expression, Label, Table, Value};
+ 
+ /// A statement execution plan.
+ ///
+@@ -50,6 +50,11 @@
+     /// exist, unless if_exists is true.
+     DropTable { name: String, if_exists: bool },
+ 
++    /// An ALTER TABLE plan. Alters the given table's columns, rewriting its
++    /// rows and indexes as needed. Errors if the table does not exist or the
++    /// alteration is invalid.
++    AlterTable { name: String, alteration: Alteration },
++
+     /// A DELETE plan. Deletes rows in table that match the rows from source.
+     /// primary_key specifies the primary key column index in the source rows.
+     Delete { table: String, primary_key: usize, source: Node },
+@@ -88,7 +93,7 @@
+     pub fn optimize(self) -> Result<Self> {
+         let optimize = |node| OPTIMIZERS.iter().try_fold(node, |node, opt| opt.optimize(node));
+         Ok(match self {
+-            Self::CreateTable { .. } | Self::DropTable { .. } => self,
++            Self::CreateTable { .. } | Self::DropTable { .. } | Self::AlterTable { .. } => self,
+             Self::Delete { table, primary_key, source } => {
+                 Self::Delete { table, primary_key, source: optimize(source)? }
+             }
+@@ -435,6 +440,7 @@
+         match self {
+             Self::CreateTable { schema } => write!(f, "CreateTable: {}", schema.name),
+             Self::DropTable { name: table, .. } => write!(f, "DropTable: {table}"),
++            Self::AlterTable { name: table, .. } => write!(f, "AlterTable: {table}"),
+             Self::Delete { table, source, .. } => {
+                 write!(f, "Delete: {table}")?;
+                 source.format(f, "", false, true)
+diff -ruN -x target -x __pycache__ -x task rust/src/sql/planner/planner.rs refs/alter/rust/src/sql/planner/planner.rs
+--- rust/src/sql/planner/planner.rs	2026-11-16 22:17:29.970901001 +0000
++++ refs/alter/rust/src/sql/planner/planner.rs	2026-11-17 17:00:49.411775008 +0000
+@@ -7,7 +7,7 @@
+ use crate::error::Result;
+ use crate::sql::engine::Catalog;
+ use crate::sql::parser::ast;
+-use crate::sql::types::{Column, Expression, Label, Table, Value};
++use crate::sql::types::{Alteration, Column, Expression, Label, Table, Value};
+ 
+ /// The planner builds an execution plan from a parsed Abstract Syntax Tree,
+ /// using the catalog for schema information.
+@@ -31,6 +31,7 @@
+         match statement {
+             CreateTable { name, columns } => self.build_create_table(name, columns),
+             DropTable { name, if_exists } => self.build_drop_table(name, if_exists),
++            AlterTable { name, action } => self.build_alter_table(name, action),
+ 
+             Delete { table, r#where } => self.build_delete(table, r#where),
+             Insert { table, columns, values } => self.build_insert(table, columns, values),
+@@ -55,33 +56,58 @@
+         if columns.iter().filter(|c| c.primary_key).count() > 1 {
+             return errinput!("multiple primary keys for table {name}");
+         }
+-        let columns = columns
+-            .into_iter()
+-            .map(|c| {
+-                let nullable = c.nullable.unwrap_or(!c.primary_key);
+-                Ok(Column {
+-                    name: c.name,
+-                    datatype: c.datatype,
+-                    nullable,
+-                    default: match c.default {
+-                        Some(expr) => Some(Self::build_constant_value(expr)?),
+-                        None if nullable => Some(Value::Null),
+-                        None => None,
+-                    },
+-                    unique: c.unique || c.primary_key,
+-                    index: (c.index || c.unique || c.references.is_some()) && !c.primary_key,
+-                    references: c.references,
+-                })
+-            })
+-            .collect::<Result<_>>()?;
++        let columns = columns.into_iter().map(Self::build_column).collect::<Result<_>>()?;
+         Ok(Plan::CreateTable { schema: Table { name, primary_key, columns } })
+     }
+ 
++    /// Builds a table column from a CREATE TABLE (or ALTER TABLE ADD COLUMN)
++    /// column definition, deriving its implied properties.
++    fn build_column(c: ast::Column) -> Result<Column> {
++        let nullable = c.nullable.unwrap_or(!c.primary_key);
++        Ok(Column {
++            name: c.name,
++            datatype: c.datatype,
++            nullable,
++            default: match c.default {
++                Some(expr) => Some(Self::build_constant_value(expr)?),
++                None if nullable => Some(Value::Null),
++                None => None,
++            },
++            unique: c.unique || c.primary_key,
++            index: (c.index || c.unique || c.references.is_some()) && !c.primary_key,
++            references: c.references,
++        })
++    }
++
+     /// Builds a DROP TABLE plan.
+     fn build_drop_table(&self, name: String, if_exists: bool) -> Result<Plan> {
+         Ok(Plan::DropTable { name, if_exists })
+     }
+ 
++    /// Builds an ALTER TABLE plan. Most validation happens during execution via
++    /// Catalog.alter_table(), which also has access to the table's rows.
++    fn build_alter_table(&self, name: String, action: ast::AlterAction) -> Result<Plan> {
++        let table = self.catalog.must_get_table(&name)?;
++        let alteration = match action {
++            ast::AlterAction::AddColumn(column) => {
++                // The table already has a primary key, and can only have one.
++                if column.primary_key {
++                    return errinput!(
++                        "can't add primary key column {} to table {}",
++                        column.name,
++                        table.name
++                    );
++                }
++                Alteration::AddColumn(Self::build_column(column)?)
++            }
++            ast::AlterAction::DropColumn(column) => Alteration::DropColumn(column),
++            ast::AlterAction::RenameColumn { column, to } => {
++                Alteration::RenameColumn { column, to }
++            }
++        };
++        Ok(Plan::AlterTable { name: table.name, alteration })
++    }
++
+     /// Builds a DELETE plan.
+     fn build_delete(&self, table: String, r#where: Option<ast::Expression>) -> Result<Plan> {
+         let table = self.catalog.must_get_table(&table)?;
+diff -ruN -x target -x __pycache__ -x task rust/src/sql/types/mod.rs refs/alter/rust/src/sql/types/mod.rs
+--- rust/src/sql/types/mod.rs	2026-11-16 22:17:29.986901001 +0000
++++ refs/alter/rust/src/sql/types/mod.rs	2026-11-17 16:53:49.317411008 +0000
+@@ -5,5 +5,5 @@
+ mod value;
+ 
+ pub use expression::Expression;
+-pub use schema::{Column, Table};
++pub use schema::{Alteration, Column, Table};
+ pub use value::{DataType, Label, Row, Rows, Value};
+diff -ruN -x target -x __pycache__ -x task rust/src/sql/types/schema.rs refs/alter/rust/src/sql/types/schema.rs
+--- rust/src/sql/types/schema.rs	2026-11-16 22:17:29.986901001 +0000
++++ refs/alter/rust/src/sql/types/schema.rs	2026-11-17 16:53:49.317411008 +0000
+@@ -11,8 +11,9 @@
+ 
+ /// A table schema, which specifies its data structure and constraints.
+ ///
+-/// Tables can't change after they are created. There is no ALTER TABLE nor
+-/// CREATE/DROP INDEX, only CREATE TABLE and DROP TABLE.
++/// Tables are created with CREATE TABLE and dropped with DROP TABLE. Their
++/// columns can be changed with ALTER TABLE (see `Alteration`), but there is no
++/// CREATE/DROP INDEX.
+ #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+ pub struct Table {
+     /// The table name. Unique identifier for the table. Can't be empty.
+@@ -52,6 +53,23 @@
+     pub references: Option<String>,
+ }
+ 
++/// An ALTER TABLE schema change, applied to a table's columns.
++#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
++pub enum Alteration {
++    /// Adds a new column at the end of the table. Existing rows get the
++    /// column's default value.
++    AddColumn(Column),
++    /// Drops the given column, removing its values and index entries.
++    DropColumn(String),
++    /// Renames a column, keeping its position, constraints, values and index.
++    RenameColumn {
++        /// The column to rename.
++        column: String,
++        /// The new column name.
++        to: String,
++    },
++}
++
+ // Formats the table as a SQL CREATE TABLE statement.
+ impl Display for Table {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

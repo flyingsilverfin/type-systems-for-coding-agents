@@ -1,0 +1,1546 @@
+diff --git a/src/sql/execution/aggregator.rs b/src/sql/execution/aggregator.rs
+index d3640e6..3a6a280 100644
+--- a/src/sql/execution/aggregator.rs
++++ b/src/sql/execution/aggregator.rs
+@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
+ 
+ use itertools::Itertools as _;
+ 
++use crate::errinput;
+ use crate::error::Result;
+ use crate::sql::planner::Aggregate;
+ use crate::sql::types::{Expression, Row, Rows, Value};
+@@ -108,6 +109,14 @@ impl Accumulator {
+         if value == Value::Null {
+             return Ok(());
+         }
++        // Dates can't be summed or averaged.
++        if matches!(value, Value::Date(_)) {
++            match self {
++                Self::Average { .. } => return errinput!("AVG can't be used with DATE"),
++                Self::Sum(_) => return errinput!("SUM can't be used with DATE"),
++                _ => {}
++            }
++        }
+         match self {
+             Self::Average { sum, count } => (*sum, *count) = (sum.checked_add(&value)?, *count + 1),
+             Self::Count(count) => *count += 1,
+diff --git a/src/sql/execution/export.rs b/src/sql/execution/export.rs
+index 459a9b3..c6527c4 100644
+--- a/src/sql/execution/export.rs
++++ b/src/sql/execution/export.rs
+@@ -127,6 +127,7 @@ pub fn sql_literal(value: &Value) -> String {
+         Value::Float(f) if f.is_infinite() => "-INFINITY".to_string(),
+         Value::Float(_) => value.to_string(),
+         Value::String(s) => format!("'{}'", s.replace('\'', "''")),
++        Value::Date(_) => value.to_sql(),
+     }
+ }
+ 
+diff --git a/src/sql/execution/import.rs b/src/sql/execution/import.rs
+index 684c1e2..a5f7409 100644
+--- a/src/sql/execution/import.rs
++++ b/src/sql/execution/import.rs
+@@ -18,7 +18,7 @@ use crate::error::Result;
+ use crate::sql::engine::Transaction;
+ use crate::sql::parser::ast::ImportFormat;
+ use crate::sql::planner::{Node, Plan};
+-use crate::sql::types::{DataType, Expression, Table, Value};
++use crate::sql::types::{DataType, Expression, Table, Value, parse_date};
+ use crate::{errdata, errinput};
+ 
+ /// A row read from an import line: column indexes and their values.
+@@ -172,6 +172,11 @@ fn json_value(json: &serde_json::Value, datatype: DataType) -> Option<Value> {
+             _ => None,
+         },
+         DataType::String => json.as_str().map(|s| Value::String(s.to_string())),
++        // Dates always use the typed form {"type":"DATE","value":"YYYY-MM-DD"}.
++        DataType::Date => match json {
++            Json::Object(_) => typed_value(json, datatype),
++            _ => None,
++        },
+     }
+ }
+ 
+@@ -198,6 +203,7 @@ fn typed_value(json: &serde_json::Value, datatype: DataType) -> Option<Value> {
+ /// * FLOAT: NaN, inf, -inf, or an optional -, digits, an optional fraction,
+ ///   and an optional exponent.
+ /// * STRING: any text.
++/// * DATE: YYYY-MM-DD.
+ fn parse_value(text: &str, datatype: DataType) -> Option<Value> {
+     static INTEGER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^-?[0-9]+$").unwrap());
+     static FLOAT: LazyLock<Regex> =
+@@ -219,6 +225,7 @@ fn parse_value(text: &str, datatype: DataType) -> Option<Value> {
+             _ => None,
+         },
+         DataType::String => Some(Value::String(text.to_string())),
++        DataType::Date => parse_date(text).map(Value::Date),
+     }
+ }
+ 
+diff --git a/src/sql/json.rs b/src/sql/json.rs
+index b2d7560..8630fd1 100644
+--- a/src/sql/json.rs
++++ b/src/sql/json.rs
+@@ -4,8 +4,8 @@
+ //!
+ //! * Values are written natively where JSON can represent them (NULL, booleans,
+ //!   integers, finite floats as displayed in query results, and strings).
+-//!   Other values (NaN and infinite floats) use a typed form with the data
+-//!   type and the value as displayed: {"type":"FLOAT","value":"NaN"}.
++//!   Other values (NaN and infinite floats, and dates) use a typed form with
++//!   the data type and the value as displayed: {"type":"FLOAT","value":"NaN"}.
+ //!
+ //! * Statement results are objects with a "result" member naming the kind of
+ //!   result, followed by its contents, e.g. {"result":"insert","count":1}.
+@@ -31,6 +31,7 @@ pub fn value(value: &Value) -> Json {
+         Value::Float(f) if f.is_finite() => Json::Number(value.to_string()),
+         Value::Float(_) => typed(value),
+         Value::String(s) => s.into(),
++        Value::Date(_) => typed(value),
+     }
+ }
+ 
+diff --git a/src/sql/parser/ast.rs b/src/sql/parser/ast.rs
+index 1f8453a..96f2539 100644
+--- a/src/sql/parser/ast.rs
++++ b/src/sql/parser/ast.rs
+@@ -279,6 +279,8 @@ pub enum Literal {
+     Integer(i64),
+     Float(f64),
+     String(String),
++    /// A date, as days since 0001-01-01 (validated by the parser).
++    Date(i64),
+ }
+ 
+ /// To allow using expressions and literals in e.g. hashmaps, implement simple
+@@ -293,6 +295,7 @@ impl PartialEq for Literal {
+             (Self::Integer(l), Self::Integer(r)) => l == r,
+             (Self::Float(l), Self::Float(r)) => l.to_bits() == r.to_bits(),
+             (Self::String(l), Self::String(r)) => l == r,
++            (Self::Date(l), Self::Date(r)) => l == r,
+             (_, _) => false,
+         }
+     }
+@@ -309,6 +312,7 @@ impl Hash for Literal {
+             Self::Integer(v) => v.hash(state),
+             Self::Float(v) => v.to_bits().hash(state),
+             Self::String(v) => v.hash(state),
++            Self::Date(v) => v.hash(state),
+         }
+     }
+ }
+diff --git a/src/sql/parser/lexer.rs b/src/sql/parser/lexer.rs
+index 7c89259..ba52bdc 100644
+--- a/src/sql/parser/lexer.rs
++++ b/src/sql/parser/lexer.rs
+@@ -98,6 +98,7 @@ pub enum Keyword {
+     Create,
+     Cross,
+     Csv,
++    Date,
+     Default,
+     Delete,
+     Desc,
+@@ -184,6 +185,7 @@ impl TryFrom<&str> for Keyword {
+             "create" => Self::Create,
+             "cross" => Self::Cross,
+             "csv" => Self::Csv,
++            "date" => Self::Date,
+             "default" => Self::Default,
+             "delete" => Self::Delete,
+             "desc" => Self::Desc,
+@@ -268,6 +270,7 @@ impl Display for Keyword {
+             Self::Create => "CREATE",
+             Self::Cross => "CROSS",
+             Self::Csv => "CSV",
++            Self::Date => "DATE",
+             Self::Default => "DEFAULT",
+             Self::Delete => "DELETE",
+             Self::Desc => "DESC",
+diff --git a/src/sql/parser/parser.rs b/src/sql/parser/parser.rs
+index 8bded4a..3f8892b 100644
+--- a/src/sql/parser/parser.rs
++++ b/src/sql/parser/parser.rs
+@@ -4,7 +4,7 @@ use std::ops::Add;
+ use super::{Keyword, Lexer, Token, ast};
+ use crate::errinput;
+ use crate::error::Result;
+-use crate::sql::types::DataType;
++use crate::sql::types::{DataType, parse_date};
+ 
+ /// The SQL parser takes tokens from the lexer and parses the SQL syntax into an
+ /// Abstract Syntax Tree (AST).
+@@ -215,6 +215,7 @@ impl Parser<'_> {
+             Token::Keyword(Keyword::Float | Keyword::Double) => DataType::Float,
+             Token::Keyword(Keyword::Int | Keyword::Integer) => DataType::Integer,
+             Token::Keyword(Keyword::String | Keyword::Text | Keyword::Varchar) => DataType::String,
++            Token::Keyword(Keyword::Date) => DataType::Date,
+             token => return errinput!("unexpected token {token}"),
+         };
+         let mut column = ast::Column {
+@@ -735,6 +736,15 @@ impl Parser<'_> {
+             Token::Keyword(Keyword::NaN) => ast::Literal::Float(f64::NAN).into(),
+             Token::Keyword(Keyword::Null) => ast::Literal::Null.into(),
+ 
++            // Date literal: DATE 'YYYY-MM-DD'. The string is validated here.
++            Token::Keyword(Keyword::Date) => match self.next()? {
++                Token::String(s) => match parse_date(&s) {
++                    Some(days) => ast::Literal::Date(days).into(),
++                    None => return errinput!("invalid date '{s}'"),
++                },
++                token => return errinput!("expected date string, found {token}"),
++            },
++
+             // Function call.
+             Token::Ident(name) if self.next_is(Token::OpenParen) => {
+                 let mut args = Vec::new();
+diff --git a/src/sql/planner/plan.rs b/src/sql/planner/plan.rs
+index cc73f1f..7ff0849 100644
+--- a/src/sql/planner/plan.rs
++++ b/src/sql/planner/plan.rs
+@@ -531,7 +531,7 @@ impl Node {
+                     write!(f, " as {alias}.{column}")?;
+                 }
+                 if !values.is_empty() && values.len() < 10 {
+-                    write!(f, " ({})", values.iter().join(", "))?;
++                    write!(f, " ({})", values.iter().map(Value::to_sql).join(", "))?;
+                 } else {
+                     write!(f, " ({} values)", values.len())?;
+                 }
+@@ -543,7 +543,7 @@ impl Node {
+                     write!(f, " as {alias}")?;
+                 }
+                 if !keys.is_empty() && keys.len() < 10 {
+-                    write!(f, " ({})", keys.iter().join(", "))?;
++                    write!(f, " ({})", keys.iter().map(Value::to_sql).join(", "))?;
+                 } else {
+                     write!(f, " ({} keys)", keys.len())?;
+                 }
+diff --git a/src/sql/planner/planner.rs b/src/sql/planner/planner.rs
+index 580fd7f..49135f1 100644
+--- a/src/sql/planner/planner.rs
++++ b/src/sql/planner/planner.rs
+@@ -527,6 +527,7 @@ impl<'a, C: Catalog> Planner<'a, C> {
+                 ast::Literal::Integer(i) => Value::Integer(i),
+                 ast::Literal::Float(f) => Value::Float(f),
+                 ast::Literal::String(s) => Value::String(s),
++                ast::Literal::Date(days) => Value::Date(days),
+             }),
+             ast::Expression::Column(table, name) => {
+                 Column(scope.lookup_column(table.as_deref(), &name)?)
+diff --git a/src/sql/testscripts/task/date_spec_a b/src/sql/testscripts/task/date_spec_a
+new file mode 100644
+index 0000000..64946b4
+--- /dev/null
++++ b/src/sql/testscripts/task/date_spec_a
+@@ -0,0 +1,512 @@
++> SELECT DATE '2024-01-15', DATE '0033-04-03', '2024-01-15'
++---
++2024-01-15, 0033-04-03, '2024-01-15'
++
++> SELECT DATE '2024-01-15' = DATE '2024-01-15', DATE '2024-12-31' < DATE '2025-01-01', DATE '0999-12-31' < DATE '1000-01-01', DATE '2024-01-15' > NULL
++---
++TRUE, TRUE, TRUE, NULL
++
++> SELECT DATE '2024-01-15' + 1, 1 + DATE '2024-01-15', DATE '2024-01-15' - 1, DATE '2024-01-15' - -17, DATE '2024-02-28' + 2, DATE '1900-02-28' + 1
++---
++2024-01-16, 2024-01-16, 2024-01-14, 2024-02-01, 2024-03-01, 1900-03-01
++
++> SELECT DATE '2024-01-15' - DATE '2024-01-01', DATE '2024-01-01' - DATE '2024-01-15', DATE '2024-03-01' - DATE '2024-02-01', DATE '9999-12-31' - DATE '0001-01-01'
++---
++14, -14, 29, 3652058
++
++> SELECT DATE '2024-01-01' + 2 * 3, DATE '2024-01-10' - 1 - 2, DATE '2024-01-10' - DATE '2024-01-01' + 1, 1 + DATE '2024-01-10' - DATE '2024-01-01'
++---
++2024-01-07, 2024-01-07, 10, 10
++
++> SELECT DATE '9999-12-30' + 1, DATE '0001-01-01' + 3652058, DATE '2000-02-29', DATE '2024-02-29' - DATE '2023-02-28', DATE '0004-02-29'
++---
++9999-12-31, 9999-12-31, 2000-02-29, 366, 0004-02-29
++
++> SELECT date '2024-01-15', DATE  '0001-01-01' - 0
++---
++2024-01-15, 0001-01-01
++
++!> SELECT DATE '2023-02-29'
++---
++Error: invalid input: invalid date '2023-02-29'
++
++!> SELECT DATE '2024-13-01'
++---
++Error: invalid input: invalid date '2024-13-01'
++
++!> SELECT DATE '2024-00-10'
++---
++Error: invalid input: invalid date '2024-00-10'
++
++!> SELECT DATE '2024-01-00'
++---
++Error: invalid input: invalid date '2024-01-00'
++
++!> SELECT DATE '2024-01-32'
++---
++Error: invalid input: invalid date '2024-01-32'
++
++!> SELECT DATE '2024-04-31'
++---
++Error: invalid input: invalid date '2024-04-31'
++
++!> SELECT DATE '1900-02-29'
++---
++Error: invalid input: invalid date '1900-02-29'
++
++!> SELECT DATE '0000-01-01'
++---
++Error: invalid input: invalid date '0000-01-01'
++
++!> SELECT DATE '2024-1-15'
++---
++Error: invalid input: invalid date '2024-1-15'
++
++!> SELECT DATE '24-01-15'
++---
++Error: invalid input: invalid date '24-01-15'
++
++!> SELECT DATE '2024/01/15'
++---
++Error: invalid input: invalid date '2024/01/15'
++
++!> SELECT DATE '20240115'
++---
++Error: invalid input: invalid date '20240115'
++
++!> SELECT DATE '+024-01-15'
++---
++Error: invalid input: invalid date '+024-01-15'
++
++!> SELECT DATE '2024-01-15T00:00:00'
++---
++Error: invalid input: invalid date '2024-01-15T00:00:00'
++
++!> SELECT DATE '2024-01-15 '
++---
++Error: invalid input: invalid date '2024-01-15 '
++
++!> SELECT DATE 'today'
++---
++Error: invalid input: invalid date 'today'
++
++!> SELECT DATE ''
++---
++Error: invalid input: invalid date ''
++
++!> SELECT DATE 'it''s'
++---
++Error: invalid input: invalid date 'it's'
++
++!> SELECT DATE 20240115
++---
++Error: invalid input: expected date string, found 20240115
++
++!> SELECT DATE d
++---
++Error: invalid input: expected date string, found d
++
++!> SELECT DATE ('2024-01-15')
++---
++Error: invalid input: expected date string, found (
++
++!> SELECT DATE NULL
++---
++Error: invalid input: expected date string, found NULL
++
++!> SELECT DATE FROM t
++---
++Error: invalid input: expected date string, found FROM
++
++!> SELECT DATE
++---
++Error: invalid input: unexpected end of input
++
++!> SELECT DATE '2024-13-01' +
++---
++Error: invalid input: invalid date '2024-13-01'
++
++!> SELECT DATE '2024-13-01', DATE 'today'
++---
++Error: invalid input: invalid date '2024-13-01'
++
++!> SELECT FROM DATE '2024-13-01'
++---
++Error: invalid input: expected expression atom, found FROM
++
++!> CREATE TABLE date (id INT PRIMARY KEY)
++---
++Error: invalid input: expected identifier, got DATE
++
++!> CREATE TABLE t (id INT PRIMARY KEY, date DATE)
++---
++Error: invalid input: expected identifier, got DATE
++
++> CREATE TABLE "date" (id INT PRIMARY KEY, "date" DATE)
++---
++ok
++
++schema "date"
++---
++CREATE TABLE "date" (
++  id INTEGER PRIMARY KEY,
++  "date" DATE DEFAULT NULL
++)
++
++> CREATE TABLE trip (id INT PRIMARY KEY, start DATE INDEX, finish DATE, cost INT)
++---
++ok
++
++> CREATE TABLE holiday (day DATE PRIMARY KEY, name STRING NOT NULL, moved DATE DEFAULT DATE '2024-12-24' + 2, seen DATE UNIQUE)
++---
++ok
++
++schema
++---
++CREATE TABLE "date" (
++  id INTEGER PRIMARY KEY,
++  "date" DATE DEFAULT NULL
++)
++CREATE TABLE holiday (
++  day DATE PRIMARY KEY,
++  name STRING NOT NULL,
++  moved DATE DEFAULT DATE '2024-12-26',
++  seen DATE DEFAULT NULL UNIQUE INDEX
++)
++CREATE TABLE trip (
++  id INTEGER PRIMARY KEY,
++  start DATE DEFAULT NULL INDEX,
++  finish DATE DEFAULT NULL,
++  cost INTEGER DEFAULT NULL
++)
++
++!> CREATE TABLE tt (id INT PRIMARY KEY, d DATE DEFAULT '2024-01-15')
++---
++Error: invalid input: invalid default type STRING for DATE column d
++
++!> CREATE TABLE tt (id INT PRIMARY KEY, d DATE DEFAULT 20240115)
++---
++Error: invalid input: invalid default type INTEGER for DATE column d
++
++!> CREATE TABLE tt (id INT PRIMARY KEY, n INT DEFAULT DATE '2024-01-15')
++---
++Error: invalid input: invalid default type DATE for INTEGER column n
++
++!> CREATE TABLE tt (id INT PRIMARY KEY, d DATE DEFAULT DATE '9999-12-31' + 1)
++---
++Error: invalid input: date out of range
++
++!> CREATE TABLE tt (id INT PRIMARY KEY, d DATE DEFAULT DATE '2024-02-30')
++---
++Error: invalid input: invalid date '2024-02-30'
++
++!> CREATE TABLE tt (id INT PRIMARY KEY, d DATE DEFAULT DATE '2024-13-01')
++---
++Error: invalid input: invalid date '2024-13-01'
++
++> INSERT INTO trip VALUES (1, DATE '2024-05-01', DATE '2024-05-10', 100), (2, DATE '2024-12-20', DATE '2025-01-03', 250), (3, DATE '2024-05-01', NULL, NULL)
++---
++ok
++
++> INSERT INTO holiday (day, name) VALUES (DATE '2024-12-25', 'xmas'), (DATE '2024-05-01', 'may day')
++---
++ok
++
++[plan]> SELECT DATE '2024-02-28' + 2, DATE '2024-03-01' - DATE '2024-02-01', DATE '2024-01-01' < DATE '2024-01-02'
++---
++Projection: DATE '2024-03-01', 29, TRUE
++└─ Values: blank row
++2024-03-01, 29, TRUE
++
++[plan]> SELECT id, finish - start, finish + 1 FROM trip WHERE finish >= DATE '2024-05-01' + 9 ORDER BY finish DESC
++---
++Remap: trip.id, #1, #2 (dropped: trip.finish)
++└─ Order: trip.finish desc
++   └─ Projection: trip.id, trip.finish - trip.start, trip.finish + 1, trip.finish
++      └─ Scan: trip (trip.finish > DATE '2024-05-10' OR trip.finish = DATE '2024-05-10')
++2, 14, 2025-01-04
++1, 9, 2024-05-11
++
++[plan]> SELECT * FROM holiday WHERE day = DATE '2024-12-25' OR day = DATE '2024-04-30' + 1
++---
++KeyLookup: holiday (DATE '2024-12-25', DATE '2024-05-01')
++2024-12-25, 'xmas', 2024-12-26, NULL
++2024-05-01, 'may day', 2024-12-26, NULL
++
++[plan]> SELECT id FROM trip WHERE start = DATE '2024-05-01' AND cost > 50
++---
++Projection: trip.id
++└─ Filter: trip.cost > 50
++   └─ IndexLookup: trip.start (DATE '2024-05-01')
++1
++
++[plan]> SELECT trip.id, holiday.name FROM trip JOIN holiday ON trip.start = holiday.day
++---
++Projection: trip.id, holiday.name
++└─ HashJoin: inner on trip.start = holiday.day
++   ├─ Scan: trip
++   └─ Scan: holiday
++1, 'may day'
++3, 'may day'
++
++[plan]> INSERT INTO holiday (day, name) VALUES (DATE '2025-01-01', 'new year')
++---
++Insert: holiday
++└─ Values: DATE '2025-01-01', 'new year'
++
++[plan]> UPDATE trip SET finish = start + 7 WHERE finish IS NULL
++---
++Update: trip (finish=trip.start + 7)
++└─ Scan: trip (trip.finish IS NULL)
++
++[plan]> DELETE FROM holiday WHERE day = DATE '2025-01-01'
++---
++Delete: holiday
++└─ KeyLookup: holiday (DATE '2025-01-01')
++
++> SELECT * FROM holiday WHERE day = '2024-12-25'
++---
++ok
++
++> SELECT * FROM holiday WHERE day = 20241225
++---
++ok
++
++> SELECT * FROM holiday WHERE day IS NAN
++---
++ok
++
++> SELECT trip.id, holiday.name FROM trip JOIN holiday ON trip.id = holiday.day
++---
++ok
++
++!> SELECT trip.id, holiday.name FROM trip JOIN holiday ON trip.id < holiday.day
++---
++Error: invalid input: can't compare 1 and 2024-05-01
++
++!> INSERT INTO holiday (day, name) VALUES (DATE '2024-12-25', 'dup')
++---
++Error: invalid input: primary key 2024-12-25 already exists
++
++!> INSERT INTO holiday (day, name) VALUES (DATE '2024-12-26', 'x') , (DATE '2024-13-01', 'bad')
++---
++Error: invalid input: invalid date '2024-13-01'
++
++> SELECT * FROM holiday
++---
++2024-05-01, 'may day', 2024-12-26, NULL
++2024-12-25, 'xmas', 2024-12-26, NULL
++
++!> SELECT DATE '2024-01-15' + 9223372036854775807
++---
++Error: invalid input: date out of range
++
++!> SELECT DATE '2024-01-15' - 9223372036854775807
++---
++Error: invalid input: date out of range
++
++!> SELECT DATE '2024-01-15' - (-9223372036854775807 - 1)
++---
++Error: invalid input: date out of range
++
++!> SELECT DATE '9999-12-31' + 1
++---
++Error: invalid input: date out of range
++
++!> SELECT 1 + DATE '9999-12-31'
++---
++Error: invalid input: date out of range
++
++!> SELECT DATE '0001-01-01' - 1
++---
++Error: invalid input: date out of range
++
++!> SELECT DATE '2024-01-15' + 3000000
++---
++Error: invalid input: date out of range
++
++!> SELECT DATE '2024-01-15' + DATE '2024-01-16'
++---
++Error: invalid input: can't add 2024-01-15 and 2024-01-16
++
++!> SELECT 1 - DATE '2024-01-15'
++---
++Error: invalid input: can't subtract 1 and 2024-01-15
++
++!> SELECT DATE '2024-01-15' + 1.0
++---
++Error: invalid input: can't add 2024-01-15 and 1.0
++
++!> SELECT 1.5 + DATE '2024-01-15'
++---
++Error: invalid input: can't add 1.5 and 2024-01-15
++
++!> SELECT DATE '2024-01-15' - 0.5
++---
++Error: invalid input: can't subtract 2024-01-15 and 0.5
++
++!> SELECT DATE '2024-01-15' + TRUE
++---
++Error: invalid input: can't add 2024-01-15 and TRUE
++
++!> SELECT DATE '2024-01-15' + '1'
++---
++Error: invalid input: can't add 2024-01-15 and '1'
++
++!> SELECT DATE '2024-01-15' * 2
++---
++Error: invalid input: can't multiply 2024-01-15 and 2
++
++!> SELECT 2 * DATE '2024-01-15'
++---
++Error: invalid input: can't multiply 2 and 2024-01-15
++
++!> SELECT DATE '2024-01-15' / 2
++---
++Error: invalid input: can't divide 2024-01-15 and 2
++
++!> SELECT DATE '2024-01-15' % 7
++---
++Error: invalid input: can't take remainder of 2024-01-15 and 7
++
++!> SELECT DATE '2024-01-15' ^ 2
++---
++Error: invalid input: can't exponentiate 2024-01-15 and 2
++
++!> SELECT -DATE '2024-01-15'
++---
++Error: invalid input: can't negate 2024-01-15
++
++!> SELECT +DATE '2024-01-15'
++---
++Error: invalid input: can't take the identity of 2024-01-15
++
++!> SELECT DATE '2024-01-15'!
++---
++Error: invalid input: can't take factorial of 2024-01-15
++
++!> SELECT sqrt(DATE '2024-01-15')
++---
++Error: invalid input: can't take square root of 2024-01-15
++
++!> SELECT DATE '2024-01-15' * NULL
++---
++Error: invalid input: can't multiply 2024-01-15 and NULL
++
++!> SELECT NULL / DATE '2024-01-15'
++---
++Error: invalid input: can't divide NULL and 2024-01-15
++
++!> SELECT DATE '2024-01-15' = '2024-01-15'
++---
++Error: invalid input: can't compare 2024-01-15 and '2024-01-15'
++
++!> SELECT '2024-01-15' < DATE '2024-01-15'
++---
++Error: invalid input: can't compare '2024-01-15' and 2024-01-15
++
++!> SELECT DATE '2024-01-15' > 20240115
++---
++Error: invalid input: can't compare 2024-01-15 and 20240115
++
++!> SELECT DATE '2024-01-15' != TRUE
++---
++Error: invalid input: can't compare 2024-01-15 and TRUE
++
++!> SELECT 1.5 = DATE '2024-01-15'
++---
++Error: invalid input: can't compare 1.5 and 2024-01-15
++
++!> SELECT DATE '2024-01-15' IS NAN
++---
++Error: invalid input: IS NAN can't be used with DATE
++
++!> SELECT DATE '2024-01-15' LIKE '2024%'
++---
++Error: invalid input: can't LIKE 2024-01-15 and '2024%'
++
++!> SELECT SUM(DATE '2024-01-01')
++---
++Error: invalid input: SUM can't be used with DATE
++
++!> SELECT AVG(DATE '2024-01-01')
++---
++Error: invalid input: AVG can't be used with DATE
++
++> SELECT SUM(finish - start), COUNT(finish) FROM trip
++---
++30, 3
++
++> SELECT COUNT(*), MIN(start), MAX(start), SUM(finish - start) FROM trip
++---
++3, 2024-05-01, 2024-12-20, 30
++
++!> SELECT AVG(start + 1) FROM trip
++---
++Error: invalid input: AVG can't be used with DATE
++
++!> UPDATE trip SET start = '2024-05-05' WHERE id = 1
++---
++Error: invalid input: invalid datatype STRING for DATE column start
++
++!> UPDATE trip SET start = 20240301 WHERE id = 1
++---
++Error: invalid input: invalid datatype INTEGER for DATE column start
++
++!> UPDATE trip SET cost = start + 1 WHERE id = 1
++---
++Error: invalid input: invalid datatype DATE for INTEGER column cost
++
++!> UPDATE trip SET cost = DATE '2024-01-01' WHERE id = 1
++---
++Error: invalid input: invalid datatype DATE for INTEGER column cost
++
++!> UPDATE trip SET start = DATE '2024-13-01' WHERE FALSE
++---
++Error: invalid input: invalid date '2024-13-01'
++
++!> SELECT id FROM trip WHERE start
++---
++Error: invalid input: filter returned 2024-05-01, expected boolean
++
++!> SELECT id FROM trip WHERE finish = '2024-05-10'
++---
++Error: invalid input: can't compare 2024-05-10 and '2024-05-10'
++
++!> SELECT id FROM trip WHERE finish >= cost
++---
++Error: invalid input: can't compare 2024-05-10 and 100
++
++!> SELECT id FROM trip WHERE start IS NOT NAN
++---
++Error: invalid input: IS NAN can't be used with DATE
++
++> SELECT id FROM trip WHERE start = DATE '2024-05-01' OR start IS NULL ORDER BY id
++---
++1
++3
++
++> SELECT start FROM trip GROUP BY start ORDER BY start
++---
++2024-05-01
++2024-12-20
++
++> SELECT MIN(finish), MAX(finish), COUNT(finish) FROM trip
++---
++2024-05-08, 2025-01-03, 3
++
++> SELECT DATE '2024-01-15' = NULL, DATE '2024-01-15' IS NULL, DATE '2024-01-15' IS NOT NULL
++---
++NULL, FALSE, TRUE
++
++> SELECT * FROM trip ORDER BY finish
++---
++3, 2024-05-01, 2024-05-08, NULL
++1, 2024-05-01, 2024-05-10, 100
++2, 2024-12-20, 2025-01-03, 250
++
++> SELECT * FROM trip ORDER BY finish DESC
++---
++2, 2024-12-20, 2025-01-03, 250
++1, 2024-05-01, 2024-05-10, 100
++3, 2024-05-01, 2024-05-08, NULL
+diff --git a/src/sql/testscripts/task/date_spec_b b/src/sql/testscripts/task/date_spec_b
+new file mode 100644
+index 0000000..94ba777
+--- /dev/null
++++ b/src/sql/testscripts/task/date_spec_b
+@@ -0,0 +1,397 @@
++> CREATE TABLE cal (day DATE PRIMARY KEY, label STRING)
++---
++ok
++
++> INSERT INTO cal VALUES (DATE '2024-01-01', 'a'), (DATE '2024-01-02', 'b'), (DATE '2024-01-03', 'c')
++---
++ok
++
++> CREATE TABLE u (id INT PRIMARY KEY, u DATE UNIQUE, n DATE NULL INDEX)
++---
++ok
++
++> INSERT INTO u VALUES (1, DATE '2024-01-02', NULL), (2, NULL, NULL), (3, NULL, DATE '2024-02-29'), (4, DATE '2024-01-05', DATE '2024-02-29')
++---
++ok
++
++!> INSERT INTO u VALUES (5, DATE '2024-01-02', NULL)
++---
++Error: invalid input: value 2024-01-02 already in unique column u
++
++> SELECT id FROM u WHERE u = DATE '2024-01-02' OR u IS NULL ORDER BY id
++---
++1
++2
++3
++
++> SELECT id FROM u WHERE n = DATE '2024-02-29' ORDER BY id
++---
++3
++4
++
++> SELECT id FROM u WHERE n IS NULL OR n = DATE '2024-02-29' ORDER BY id
++---
++1
++2
++3
++4
++
++!> UPDATE u SET u = DATE '2024-01-05' WHERE id = 1
++---
++Error: invalid input: value 2024-01-05 already in unique column u
++
++> UPDATE u SET u = NULL WHERE id = 4
++---
++ok
++
++> UPDATE u SET u = DATE '2024-01-05' WHERE id = 1
++---
++ok
++
++> SELECT id, u FROM u ORDER BY id
++---
++1, 2024-01-05
++2, NULL
++3, NULL
++4, NULL
++
++[plan]> SELECT id FROM u WHERE u = DATE '2024-01-05'
++---
++Projection: u.id
++└─ IndexLookup: u.u (DATE '2024-01-05')
++1
++
++> DELETE FROM u WHERE n = DATE '2024-02-29' AND id = 3
++---
++ok
++
++> SELECT id FROM u WHERE n = DATE '2024-02-29'
++---
++4
++
++> CREATE TABLE tmp0 (id INT PRIMARY KEY, d DATE REFERENCES cal)
++---
++ok
++
++> CREATE TABLE booking (id INT PRIMARY KEY, d DATE REFERENCES cal INDEX)
++---
++ok
++
++!> CREATE TABLE bad (id INT PRIMARY KEY, d INT REFERENCES cal)
++---
++Error: invalid input: can't reference DATE primary key of cal from INTEGER column d
++
++> CREATE TABLE trip2 (id INT PRIMARY KEY, d DATE INDEX REFERENCES cal)
++---
++ok
++
++> CREATE TABLE cal_trip (id INT PRIMARY KEY, d INT)
++---
++ok
++
++!> CREATE TABLE bad2 (id INT PRIMARY KEY, d DATE REFERENCES cal_trip)
++---
++Error: invalid input: can't reference INTEGER primary key of cal_trip from DATE column d
++
++> INSERT INTO booking VALUES (1, DATE '2024-01-03')
++---
++ok
++
++!> INSERT INTO booking VALUES (2, DATE '2024-01-04')
++---
++Error: invalid input: reference 2024-01-04 not in table cal
++
++!> DELETE FROM cal WHERE day = DATE '2024-01-03'
++---
++Error: invalid input: row referenced by booking.id=1
++
++!> UPDATE booking SET d = DATE '2024-01-09' WHERE id = 1
++---
++Error: invalid input: reference 2024-01-09 not in table cal
++
++> UPDATE cal SET day = DATE '2024-01-09' WHERE day = DATE '2024-01-01'
++---
++ok
++
++> SELECT * FROM cal ORDER BY day
++---
++2024-01-02, 'b'
++2024-01-03, 'c'
++2024-01-09, 'a'
++
++!> UPDATE cal SET day = DATE '2024-01-09' WHERE day = DATE '2024-01-02'
++---
++Error: invalid input: primary key 2024-01-09 already exists
++
++> CREATE TABLE ev (id INT PRIMARY KEY, d DATE, g STRING, amt INT)
++---
++ok
++
++> INSERT INTO ev VALUES (1, DATE '2024-01-01', 'x', 5), (2, DATE '2024-01-01', 'y', 7), (3, NULL, 'x', 1), (4, DATE '2023-12-31', 'x', 2), (5, DATE '0001-01-01', 'z', 3), (6, DATE '9999-12-31', 'z', 4)
++---
++ok
++
++> SELECT d FROM ev GROUP BY d ORDER BY d
++---
++NULL
++0001-01-01
++2023-12-31
++2024-01-01
++9999-12-31
++
++> SELECT d, COUNT(*), MIN(id), MAX(id) FROM ev GROUP BY d ORDER BY d DESC
++---
++9999-12-31, 1, 6, 6
++2024-01-01, 2, 1, 2
++2023-12-31, 1, 4, 4
++0001-01-01, 1, 5, 5
++NULL, 1, 3, 3
++
++> SELECT g, MAX(d), MIN(d), COUNT(d) FROM ev GROUP BY g HAVING MAX(d) > DATE '2024-01-01' ORDER BY g
++---
++'z', 9999-12-31, 0001-01-01, 2
++
++> SELECT id FROM ev ORDER BY d LIMIT 2 OFFSET 1
++---
++5
++4
++
++> SELECT id FROM ev ORDER BY d
++---
++3
++5
++4
++1
++2
++6
++
++> SELECT id, d FROM ev WHERE d IS NULL OR d >= DATE '2024-01-01' ORDER BY id
++---
++1, 2024-01-01
++2, 2024-01-01
++3, NULL
++6, 9999-12-31
++
++> SELECT id, d - 1 AS nd FROM ev WHERE d - DATE '2024-01-01' > 0 ORDER BY id
++---
++6, 9999-12-30
++
++> SELECT SUM(amt), COUNT(*) FROM ev WHERE d = NULL
++---
++NULL, 0
++
++> SELECT COUNT(d), MIN(d), MAX(d) FROM ev WHERE id > 100
++---
++0, NULL, NULL
++
++> SELECT SUM(d) FROM ev WHERE id > 100
++---
++NULL
++
++> SELECT SUM(d - DATE '2024-01-01') FROM ev WHERE id = 1
++---
++0
++
++> SELECT AVG(d) FROM ev WHERE id > 100
++---
++NULL
++
++> SELECT SUM(d) FROM ev WHERE d IS NULL
++---
++NULL
++
++> SELECT a.id, b.id FROM ev a JOIN ev b ON a.d = b.d AND a.id < b.id ORDER BY a.id
++---
++1, 2
++
++> SELECT a.id, c.label FROM ev a LEFT JOIN cal c ON a.d = c.day ORDER BY a.id
++---
++1, NULL
++2, NULL
++3, NULL
++4, NULL
++5, NULL
++6, NULL
++
++> SELECT a.id, c.label FROM ev a JOIN cal c ON a.d < c.day ORDER BY a.id, c.label
++---
++1, 'a'
++1, 'b'
++1, 'c'
++2, 'a'
++2, 'b'
++2, 'c'
++4, 'a'
++4, 'b'
++4, 'c'
++5, 'a'
++5, 'b'
++5, 'c'
++
++> SELECT id FROM ev WHERE d > DATE '0001-01-01' ORDER BY id
++---
++1
++2
++4
++6
++
++> SELECT DATE '2024-01-15' FROM ev LIMIT 1
++---
++2024-01-15
++
++> SELECT id FROM ev WHERE d = DATE '2024-01-01' OR d = DATE '2023-12-31' ORDER BY id
++---
++1
++2
++4
++
++> SELECT id FROM ev WHERE d = DATE '2024-01-01' AND amt > 5
++---
++2
++
++> SELECT id FROM ev WHERE id = 1 OR id = 3 ORDER BY id
++---
++1
++3
++
++> SELECT COUNT(*) FROM ev WHERE d != DATE '2024-01-01'
++---
++3
++
++> SELECT id FROM ev WHERE NOT (d = DATE '2024-01-01')
++---
++4
++5
++6
++
++!> SELECT id FROM ev WHERE d
++---
++Error: invalid input: filter returned 2024-01-01, expected boolean
++
++> BEGIN
++---
++ok
++
++!> UPDATE cal SET day = DATE '2025-01-01' WHERE day = DATE '2024-01-03'
++---
++Error: invalid input: row referenced by booking.id=1
++
++> COMMIT
++---
++ok
++
++> SELECT COUNT(*) FROM cal WHERE day >= DATE '2024-12-31'
++---
++0
++
++> EXPORT cal AS SQL
++---
++CREATE TABLE cal (
++  day DATE PRIMARY KEY,
++  label STRING DEFAULT NULL
++);
++INSERT INTO cal VALUES (DATE '2024-01-02', 'b');
++INSERT INTO cal VALUES (DATE '2024-01-03', 'c');
++INSERT INTO cal VALUES (DATE '2024-01-09', 'a');
++
++> EXPORT cal AS CSV
++---
++day,label
++2024-01-02,b
++2024-01-03,c
++2024-01-09,a
++
++> EXPORT cal AS JSON
++---
++{"day":{"type":"DATE","value":"2024-01-02"},"label":"b"}
++{"day":{"type":"DATE","value":"2024-01-03"},"label":"c"}
++{"day":{"type":"DATE","value":"2024-01-09"},"label":"a"}
++
++> EXPORT ev AS SQL
++---
++CREATE TABLE ev (
++  id INTEGER PRIMARY KEY,
++  d DATE DEFAULT NULL,
++  g STRING DEFAULT NULL,
++  amt INTEGER DEFAULT NULL
++);
++INSERT INTO ev VALUES (1, DATE '2024-01-01', 'x', 5);
++INSERT INTO ev VALUES (2, DATE '2024-01-01', 'y', 7);
++INSERT INTO ev VALUES (3, NULL, 'x', 1);
++INSERT INTO ev VALUES (4, DATE '2023-12-31', 'x', 2);
++INSERT INTO ev VALUES (5, DATE '0001-01-01', 'z', 3);
++INSERT INTO ev VALUES (6, DATE '9999-12-31', 'z', 4);
++
++> CREATE TABLE imp (day DATE PRIMARY KEY, n INT)
++---
++ok
++
++> IMPORT INTO imp FROM CSV 'day,n', '2024-03-01,1', '2024-03-02,2'
++---
++ok
++
++> IMPORT INTO imp FROM JSON '{"day":{"type":"DATE","value":"2024-03-03"},"n":3}'
++---
++ok
++
++> SELECT * FROM imp ORDER BY day
++---
++2024-03-01, 1
++2024-03-02, 2
++2024-03-03, 3
++
++!> IMPORT INTO imp FROM CSV 'day,n', '2024-02-30,1'
++---
++Error: invalid input: invalid value for DATE column day on line 2
++
++!> IMPORT INTO imp FROM JSON '{"day":"2024-03-04","n":3}'
++---
++Error: invalid input: invalid value for DATE column day on line 1
++
++> CREATE TABLE d2 (id INT PRIMARY KEY, dd DATE DEFAULT DATE '2024-02-28' + 2, d3 DATE DEFAULT NULL)
++---
++ok
++
++> INSERT INTO d2 (id) VALUES (1)
++---
++ok
++
++> UPDATE d2 SET dd = DEFAULT, d3 = DATE '2000-01-01' WHERE id = 1
++---
++ok
++
++> SELECT * FROM d2
++---
++1, 2024-03-01, 2000-01-01
++
++> INSERT INTO d2 VALUES (2, DATE '2024-03-02', DATE '1999-09-09'), (3, NULL, NULL)
++---
++ok
++
++> SELECT * FROM d2 ORDER BY dd
++---
++3, NULL, NULL
++1, 2024-03-01, 2000-01-01
++2, 2024-03-02, 1999-09-09
++
++> UPDATE d2 SET dd = NULL WHERE id = 1
++---
++ok
++
++> SELECT * FROM d2 ORDER BY dd DESC
++---
++2, 2024-03-02, 1999-09-09
++1, NULL, 2000-01-01
++3, NULL, NULL
++
++> SELECT DATE '2024-02-28' + 2 * 0
++---
++2024-02-28
++
++> SELECT (DATE '2024-02-28') + (1)
++---
++2024-02-29
++
++> SELECT id FROM ev WHERE d > DATE '2024-01-01' - 1 ORDER BY d DESC LIMIT 1
++---
++6
+diff --git a/src/sql/testscripts/task/date_spec_c b/src/sql/testscripts/task/date_spec_c
+new file mode 100644
+index 0000000..9c08e12
+--- /dev/null
++++ b/src/sql/testscripts/task/date_spec_c
+@@ -0,0 +1,47 @@
++> CREATE TABLE trip (id INT PRIMARY KEY, start DATE INDEX, finish DATE, cost INT)
++---
++ok
++
++> INSERT INTO trip VALUES (1, DATE '2024-05-01', DATE '2024-05-02', 1)
++---
++ok
++
++> CREATE TABLE cal (day DATE PRIMARY KEY, label STRING)
++---
++ok
++
++> INSERT INTO cal VALUES (DATE '2024-01-02', 'a')
++---
++ok
++
++> SELECT id FROM trip WHERE start IS NAN
++---
++ok
++
++!> SELECT id FROM trip WHERE finish IS NAN
++---
++Error: invalid input: IS NAN can't be used with DATE
++
++a:> BEGIN
++---
++ok
++
++b:> BEGIN
++---
++ok
++
++a:> UPDATE cal SET label = 'z' WHERE day = DATE '2024-01-02'
++---
++ok
++
++b:!> UPDATE cal SET label = 'y' WHERE day = DATE '2024-01-02'
++---
++b: Error: serialization failure, retry transaction
++
++a:> COMMIT
++---
++ok
++
++> SELECT label FROM cal WHERE day = DATE '2024-01-02'
++---
++'z'
+diff --git a/src/sql/testscripts/task/date_spec_d b/src/sql/testscripts/task/date_spec_d
+new file mode 100644
+index 0000000..9be4989
+--- /dev/null
++++ b/src/sql/testscripts/task/date_spec_d
+@@ -0,0 +1,42 @@
++> CREATE TABLE ev (id INT PRIMARY KEY, d DATE, n INT)
++---
++ok
++
++> INSERT INTO ev VALUES (1, DATE '2024-01-01', 1), (2, NULL, 2), (3, DATE '2024-01-01', 3), (4, DATE '0001-01-01', NULL)
++---
++ok
++
++> ANALYZE ev
++---
++ok
++
++> SHOW STATISTICS ev
++---
++'id', 4, 0, 4, 1, 4, 1, 1, NULL
++'d', 4, 1, 2, 0001-01-01, 2024-01-01, 2024-01-01, 2, NULL
++'n', 4, 1, 3, 1, 3, 1, 1, NULL
++
++[json]> SELECT d FROM ev WHERE d > DATE '2000-01-01' ORDER BY d
++---
++{"result":"select","columns":["ev.d"],"rows":[[{"type":"DATE","value":"2024-01-01"}],[{"type":"DATE","value":"2024-01-01"}]]}
++
++[plan]> SELECT id FROM ev WHERE d = DATE '2024-01-01' OR id = 9
++---
++Projection: ev.id
++└─ Scan: ev (ev.d = DATE '2024-01-01' OR ev.id = 9)
++1
++3
++
++> SELECT d FROM ev ORDER BY d DESC LIMIT 1
++---
++2024-01-01
++
++dump
++---
++mvcc:NextVersion → 4 ["\x00" → "\x04"]
++mvcc:Version(sql:Table(ev), 1) → CREATE TABLE ev ( id INTEGER PRIMARY KEY, d DATE DEFAULT NULL, n INTEGER DEFAULT NULL ) ["\x04\x00\xffev\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01" → "\x01 \x02ev\x00\x03\x02id\x01\x00\x00\x01\x00\x00\x01d\x04\x01\x01\x00\x00\x00\x00\x01n\x01\x01\x01\x00\x00\x00\x00"]
++mvcc:Version(sql:Row(ev, 1), 2) → 1,2024-01-01,1 ["\x04\x02ev\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02" → "\x01\x0b\x03\x02\x02\x05\xfc\x8a\x8c\x16\x00\x02\x02"]
++mvcc:Version(sql:Row(ev, 2), 2) → 2,NULL,2 ["\x04\x02ev\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02" → "\x01\x06\x03\x02\x04\x00\x02\x04"]
++mvcc:Version(sql:Row(ev, 3), 2) → 3,2024-01-01,3 ["\x04\x02ev\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02" → "\x01\x0b\x03\x02\x06\x05\xfc\x8a\x8c\x16\x00\x02\x06"]
++mvcc:Version(sql:Row(ev, 4), 2) → 4,0001-01-01,NULL ["\x04\x02ev\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02" → "\x01\x06\x03\x02\x08\x05\x00\x00"]
++mvcc:Version(sql:Statistics(ev), 3) → rows=4 d(nulls=1 distinct=2 min=0001-01-01 max=2024-01-01 top=2024-01-01×2) id(nulls=0 distinct=4 min=1 max=4 top=1×1) n(nulls=1 distinct=3 min=1 max=3 top=1×1) ["\x04\x03ev\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x03" → "\x018\x04\x03\x01d\x01\x02\x01\x05\x00\x01\x05\xfc\x8a\x8c\x16\x00\x01\x05\xfc\x8a\x8c\x16\x00\x02\x00\x02id\x00\x04\x01\x02\x02\x01\x02\x08\x01\x02\x02\x01\x00\x01n\x01\x03\x01\x02\x02\x01\x02\x06\x01\x02\x02\x01\x00"]
+diff --git a/src/sql/types/expression.rs b/src/sql/types/expression.rs
+index 7312de1..2bf6a47 100644
+--- a/src/sql/types/expression.rs
++++ b/src/sql/types/expression.rs
+@@ -121,6 +121,7 @@ impl Expression {
+                 (Float(lhs), Integer(rhs)) => Boolean(lhs == rhs as f64),
+                 (Float(lhs), Float(rhs)) => Boolean(lhs == rhs),
+                 (String(lhs), String(rhs)) => Boolean(lhs == rhs),
++                (Date(lhs), Date(rhs)) => Boolean(lhs == rhs),
+                 (Null, _) | (_, Null) => Null,
+                 (lhs, rhs) => return errinput!("can't compare {lhs} and {rhs}"),
+             },
+@@ -133,6 +134,7 @@ impl Expression {
+                 (Float(lhs), Integer(rhs)) => Boolean(lhs > rhs as f64),
+                 (Float(lhs), Float(rhs)) => Boolean(lhs > rhs),
+                 (String(lhs), String(rhs)) => Boolean(lhs > rhs),
++                (Date(lhs), Date(rhs)) => Boolean(lhs > rhs),
+                 (Null, _) | (_, Null) => Null,
+                 (lhs, rhs) => return errinput!("can't compare {lhs} and {rhs}"),
+             },
+@@ -145,6 +147,7 @@ impl Expression {
+                 (Float(lhs), Integer(rhs)) => Boolean(lhs < rhs as f64),
+                 (Float(lhs), Float(rhs)) => Boolean(lhs < rhs),
+                 (String(lhs), String(rhs)) => Boolean(lhs < rhs),
++                (Date(lhs), Date(rhs)) => Boolean(lhs < rhs),
+                 (Null, _) | (_, Null) => Null,
+                 (lhs, rhs) => return errinput!("can't compare {lhs} and {rhs}"),
+             },
+@@ -470,7 +473,7 @@ impl<'a> Display for ExpressionDisplay<'a> {
+         let group = |expr: &'a Expression| ExpressionDisplay::new(expr, self.node, precedence);
+ 
+         match self.expr {
+-            Constant(value) => write!(f, "{value}")?,
++            Constant(value) => write!(f, "{}", value.to_sql())?,
+             Column(index) => match self.node.column_label(*index) {
+                 Label::None => write!(f, "#{index}")?,
+                 label => write!(f, "{label}")?,
+diff --git a/src/sql/types/mod.rs b/src/sql/types/mod.rs
+index 1aac697..d859742 100644
+--- a/src/sql/types/mod.rs
++++ b/src/sql/types/mod.rs
+@@ -8,4 +8,4 @@ mod value;
+ pub use expression::Expression;
+ pub use schema::{Column, Table};
+ pub use statistics::{ColumnStatistics, TableStatistics};
+-pub use value::{DataType, Label, Row, Rows, Value};
++pub use value::{DataType, Label, Row, Rows, Value, parse_date};
+diff --git a/src/sql/types/schema.rs b/src/sql/types/schema.rs
+index c60b03b..dac507b 100644
+--- a/src/sql/types/schema.rs
++++ b/src/sql/types/schema.rs
+@@ -55,7 +55,7 @@ pub struct Column {
+ // Formats the table as a SQL CREATE TABLE statement.
+ impl Display for Table {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+-        self.write_create_table(f, |value| value.to_string())
++        self.write_create_table(f, Value::to_sql)
+     }
+ }
+ 
+diff --git a/src/sql/types/value.rs b/src/sql/types/value.rs
+index c0cd3bb..7bd9255 100644
+--- a/src/sql/types/value.rs
++++ b/src/sql/types/value.rs
+@@ -24,6 +24,8 @@ pub enum DataType {
+     Float,
+     /// A UTF-8 encoded string.
+     String,
++    /// A calendar date (proleptic Gregorian), with no time or time zone.
++    Date,
+ }
+ 
+ impl Display for DataType {
+@@ -33,6 +35,7 @@ impl Display for DataType {
+             Self::Integer => write!(f, "INTEGER"),
+             Self::Float => write!(f, "FLOAT"),
+             Self::String => write!(f, "STRING"),
++            Self::Date => write!(f, "DATE"),
+         }
+     }
+ }
+@@ -61,6 +64,9 @@ pub enum Value {
+     Float(#[serde(serialize_with = "serialize_f64")] f64),
+     /// A UTF-8 encoded string.
+     String(String),
++    /// A calendar date, as the number of days since 0001-01-01 (so 0 is
++    /// 0001-01-01 and MAX_DATE is 9999-12-31). Always within that range.
++    Date(i64),
+ }
+ 
+ impl encoding::Value for Value {}
+@@ -74,6 +80,7 @@ impl Display for Value {
+             Self::Integer(integer) => integer.fmt(f),
+             Self::Float(float) => write!(f, "{float:?}"),
+             Self::String(string) => write!(f, "'{}'", string.escape_debug()),
++            Self::Date(days) => f.write_str(&format_date(*days)),
+         }
+     }
+ }
+@@ -98,6 +105,7 @@ impl PartialEq for Value {
+             (Self::Float(a), Self::Integer(b)) => *a == *b as f64,
+             (Self::Float(a), Self::Float(b)) => a == b || a.is_nan() && b.is_nan(),
+             (Self::String(a), Self::String(b)) => a == b,
++            (Self::Date(a), Self::Date(b)) => a == b,
+             (Self::Null, Self::Null) => true,
+             (_, _) => false,
+         }
+@@ -123,6 +131,7 @@ impl Hash for Value {
+                 v.to_bits().hash(hasher)
+             }
+             Self::String(v) => v.hash(hasher),
++            Self::Date(v) => v.hash(hasher),
+         }
+     }
+ }
+@@ -134,6 +143,13 @@ impl Hash for Value {
+ impl Ord for Value {
+     fn cmp(&self, other: &Self) -> Ordering {
+         match (self, other) {
++            // Dates are ordered after numbers and before strings.
++            (Self::Date(a), Self::Date(b)) => a.cmp(b),
++            (Self::Date(_), Self::String(_)) => Ordering::Less,
++            (Self::String(_), Self::Date(_)) => Ordering::Greater,
++            (Self::Date(_), _) => Ordering::Greater,
++            (_, Self::Date(_)) => Ordering::Less,
++
+             (Self::Null, Self::Null) => Ordering::Equal,
+             (Self::Boolean(a), Self::Boolean(b)) => a.cmp(b),
+             (Self::Integer(a), Self::Integer(b)) => a.cmp(b),
+@@ -170,6 +186,16 @@ impl Value {
+             Self::Integer(_) => Some(DataType::Integer),
+             Self::Float(_) => Some(DataType::Float),
+             Self::String(_) => Some(DataType::String),
++            Self::Date(_) => Some(DataType::Date),
++        }
++    }
++
++    /// Formats the value as SQL text that evaluates to it. Dates use the DATE
++    /// literal form, and other values are formatted as displayed.
++    pub fn to_sql(&self) -> String {
++        match self {
++            Self::Date(_) => format!("DATE '{self}'"),
++            value => value.to_string(),
+         }
+     }
+ 
+@@ -194,8 +220,12 @@ impl Value {
+             (Integer(lhs), Float(rhs)) => Float(*lhs as f64 + rhs),
+             (Float(lhs), Integer(rhs)) => Float(lhs + *rhs as f64),
+             (Float(lhs), Float(rhs)) => Float(lhs + rhs),
++            (Date(lhs), Integer(rhs)) | (Integer(rhs), Date(lhs)) => {
++                Date(date_offset(*lhs, *rhs as i128)?)
++            }
+             (Null, Integer(_) | Float(_) | Null) => Null,
+             (Integer(_) | Float(_), Null) => Null,
++            (Date(_), Null) | (Null, Date(_)) => Null,
+             (lhs, rhs) => return errinput!("can't add {lhs} and {rhs}"),
+         })
+     }
+@@ -288,13 +318,108 @@ impl Value {
+             (Integer(lhs), Float(rhs)) => Float(*lhs as f64 - rhs),
+             (Float(lhs), Integer(rhs)) => Float(lhs - *rhs as f64),
+             (Float(lhs), Float(rhs)) => Float(lhs - rhs),
++            (Date(lhs), Integer(rhs)) => Date(date_offset(*lhs, -(*rhs as i128))?),
++            (Date(lhs), Date(rhs)) => Integer(lhs - rhs),
+             (Null, Integer(_) | Float(_) | Null) => Null,
+             (Integer(_) | Float(_), Null) => Null,
++            (Date(_), Null) | (Null, Date(_)) => Null,
+             (lhs, rhs) => return errinput!("can't subtract {lhs} and {rhs}"),
+         })
+     }
+ }
+ 
++/// The largest date, 9999-12-31, as days since 0001-01-01.
++pub const MAX_DATE: i64 = 3_652_058;
++
++/// Offsets a date by a number of days, erroring if the result is out of range.
++/// Uses a wide integer so that any i64 offset is handled without overflow.
++fn date_offset(days: i64, offset: i128) -> Result<i64> {
++    let result = days as i128 + offset;
++    if (0..=MAX_DATE as i128).contains(&result) {
++        return Ok(result as i64);
++    }
++    errinput!("date out of range")
++}
++
++/// Returns true if the year is a leap year in the proleptic Gregorian calendar.
++pub fn is_leap_year(year: i64) -> bool {
++    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
++}
++
++/// Returns the number of days in the given month of the given year.
++fn days_in_month(year: i64, month: i64) -> i64 {
++    match month {
++        2 if is_leap_year(year) => 29,
++        2 => 28,
++        4 | 6 | 9 | 11 => 30,
++        _ => 31,
++    }
++}
++
++/// Returns the number of days from 1970-01-01 to the given date (negative
++/// before it), using the proleptic Gregorian calendar. Howard Hinnant's
++/// days_from_civil algorithm.
++fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
++    let y = if month <= 2 { year - 1 } else { year };
++    let era = y.div_euclid(400);
++    let yoe = y - era * 400;
++    let mp = (month + 9) % 12; // March = 0
++    let doy = (153 * mp + 2) / 5 + day - 1;
++    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
++    era * 146_097 + doe - 719_468
++}
++
++/// Returns the (year, month, day) of a number of days since 1970-01-01. Inverse
++/// of days_from_civil().
++fn civil_from_days(days: i64) -> (i64, i64, i64) {
++    let z = days + 719_468;
++    let era = z.div_euclid(146_097);
++    let doe = z - era * 146_097;
++    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
++    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
++    let mp = (5 * doy + 2) / 153;
++    let day = doy - (153 * mp + 2) / 5 + 1;
++    let month = if mp < 10 { mp + 3 } else { mp - 9 };
++    let year = yoe + era * 400 + i64::from(month <= 2);
++    (year, month, day)
++}
++
++/// Days from 1970-01-01 to 0001-01-01, used to convert between the two epochs.
++const DAYS_TO_YEAR_1: i64 = -719_162;
++
++/// Parses a date in the strict YYYY-MM-DD form, returning the number of days
++/// since 0001-01-01, or None if it's not a valid date in the range
++/// 0001-01-01 to 9999-12-31.
++pub fn parse_date(text: &str) -> Option<i64> {
++    let bytes = text.as_bytes();
++    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
++        return None;
++    }
++    let digits = |range: std::ops::Range<usize>| -> Option<i64> {
++        let part = &bytes[range];
++        if !part.iter().all(|b| b.is_ascii_digit()) {
++            return None;
++        }
++        part.iter().try_fold(0i64, |n, b| Some(n * 10 + i64::from(b - b'0')))
++    };
++    let year = digits(0..4)?;
++    let month = digits(5..7)?;
++    let day = digits(8..10)?;
++    if !(1..=9999).contains(&year) || !(1..=12).contains(&month) {
++        return None;
++    }
++    if !(1..=days_in_month(year, month)).contains(&day) {
++        return None;
++    }
++    Some(days_from_civil(year, month, day) - DAYS_TO_YEAR_1)
++}
++
++/// Formats a date (as days since 0001-01-01) as YYYY-MM-DD.
++pub fn format_date(days: i64) -> String {
++    let (year, month, day) = civil_from_days(days + DAYS_TO_YEAR_1);
++    format!("{year:04}-{month:02}-{day:02}")
++}
++
+ impl From<bool> for Value {
+     fn from(v: bool) -> Self {
+         Value::Boolean(v)
+diff --git a/tests/scripts/task/date_cluster b/tests/scripts/task/date_cluster
+new file mode 100644
+index 0000000..f22db41
+--- /dev/null
++++ b/tests/scripts/task/date_cluster
+@@ -0,0 +1,19 @@
++cluster nodes=3
++---
++ok
++
++c1:> CREATE TABLE trip (id INT PRIMARY KEY, start DATE INDEX, finish DATE)
++c1:> INSERT INTO trip VALUES (1, DATE '2024-02-29', DATE '2024-03-01'), (2, DATE '0001-01-01', NULL), (3, DATE '9999-12-31', DATE '2024-02-29')
++c2:> SELECT id, start, finish + 1 FROM trip ORDER BY start
++c2:> SELECT id FROM trip WHERE start = DATE '2024-02-29'
++c2: table trip
++---
++c2: 2, 0001-01-01, NULL
++c2: 1, 2024-02-29, 2024-03-02
++c2: 3, 9999-12-31, 2024-03-01
++c2: 1
++c2: CREATE TABLE trip (
++c2:   id INTEGER PRIMARY KEY,
++c2:   start DATE DEFAULT NULL INDEX,
++c2:   finish DATE DEFAULT NULL
++c2: )

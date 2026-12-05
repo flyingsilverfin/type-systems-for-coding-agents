@@ -1,0 +1,932 @@
+diff --git a/toydb/sql/execution/aggregator.py b/toydb/sql/execution/aggregator.py
+index 75c0bdb..b748028 100644
+--- a/toydb/sql/execution/aggregator.py
++++ b/toydb/sql/execution/aggregator.py
+@@ -7,7 +7,7 @@ from abc import ABC
+ from dataclasses import dataclass
+ from typing import ClassVar
+ 
+-from toydb.error import panic
++from toydb.error import errinput, panic
+ from toydb.iter import IntoIter, Map
+ from toydb.sql.planner import Aggregate
+ from toydb.sql.types import Expression, Row, Rows, Value
+@@ -90,6 +90,8 @@ class Accumulator(ABC):
+     Max: ClassVar[type["Max"]]
+     Min: ClassVar[type["Min"]]
+     Sum: ClassVar[type["Sum"]]
++    BoolAnd: ClassVar[type["BoolAnd"]]
++    BoolOr: ClassVar[type["BoolOr"]]
+ 
+     @staticmethod
+     def new(aggregate: Aggregate) -> "Accumulator":
+@@ -105,6 +107,10 @@ class Accumulator(ABC):
+                 return Min(None)
+             case Aggregate.Sum():
+                 return Sum(None)
++            case Aggregate.BoolAnd():
++                return BoolAnd(None)
++            case Aggregate.BoolOr():
++                return BoolOr(None)
+             case _:
+                 panic(f"unknown aggregate {aggregate!r}")
+ 
+@@ -134,6 +140,14 @@ class Accumulator(ABC):
+                 return Sum(Value.Integer(0).checked_add(value))
+             case Sum(sum):
+                 return Sum(sum.checked_add(value))
++            case BoolAnd(current):
++                if not isinstance(value, Value.Boolean):
++                    raise errinput(f"can't BOOL_AND {value}")
++                return BoolAnd(value.value if current is None else current and value.value)
++            case BoolOr(current):
++                if not isinstance(value, Value.Boolean):
++                    raise errinput(f"can't BOOL_OR {value}")
++                return BoolOr(value.value if current is None else current or value.value)
+             case _:
+                 panic(f"unknown accumulator {self!r}")
+ 
+@@ -150,6 +164,10 @@ class Accumulator(ABC):
+                 return Value.Null()
+             case Max(value) | Min(value) | Sum(value):
+                 return value
++            case BoolAnd(None) | BoolOr(None):
++                return Value.Null()
++            case BoolAnd(b) | BoolOr(b):
++                return Value.Boolean(b)
+             case _:
+                 panic(f"unknown accumulator {self!r}")
+ 
+@@ -180,8 +198,20 @@ class Sum(Accumulator):
+     value_: Value | None
+ 
+ 
++@dataclass(frozen=True)
++class BoolAnd(Accumulator):
++    value_: bool | None
++
++
++@dataclass(frozen=True)
++class BoolOr(Accumulator):
++    value_: bool | None
++
++
+ Accumulator.Average = Average
+ Accumulator.Count = Count
+ Accumulator.Max = Max
+ Accumulator.Min = Min
+ Accumulator.Sum = Sum
++Accumulator.BoolAnd = BoolAnd
++Accumulator.BoolOr = BoolOr
+diff --git a/toydb/sql/execution/digest.py b/toydb/sql/execution/digest.py
+index de13352..0ba0382 100644
+--- a/toydb/sql/execution/digest.py
++++ b/toydb/sql/execution/digest.py
+@@ -49,17 +49,23 @@ def digest(statement: ast.Statement) -> str:
+         case ast.Statement.Explain(inner):
+             return f"EXPLAIN {digest(inner)}"
+ 
+-        case ast.Statement.CreateTable(name, columns):
+-            return f"CREATE TABLE {format_ident(name)} ({', '.join(map(format_column, columns))})"
++        case ast.Statement.CreateTable(name, columns, if_not_exists):
++            exists = "IF NOT EXISTS " if if_not_exists else ""
++            return (
++                f"CREATE TABLE {exists}{format_ident(name)} "
++                f"({', '.join(map(format_column, columns))})"
++            )
+         case ast.Statement.DropTable(name, if_exists):
+             return f"DROP TABLE {'IF EXISTS ' if if_exists else ''}{format_ident(name)}"
+ 
+         case ast.Statement.Delete(table, where):
+             return f"DELETE FROM {format_ident(table)}{format_where(where)}"
+-        case ast.Statement.Insert(table, columns, values):
++        case ast.Statement.Insert(table, columns, values, select):
+             output = f"INSERT INTO {format_ident(table)}"
+             if columns is not None:
+                 output += f" ({', '.join(map(format_ident, columns))})"
++            if select is not None:
++                return f"{output} {format_select(select)}"
+             rows = ", ".join(f"({format_exprs(row)})" for row in values)
+             return f"{output} VALUES {rows}"
+         case ast.Statement.Update(table, set, where):
+diff --git a/toydb/sql/execution/executor.py b/toydb/sql/execution/executor.py
+index 00e510a..9f5fd21 100644
+--- a/toydb/sql/execution/executor.py
++++ b/toydb/sql/execution/executor.py
+@@ -62,8 +62,10 @@ class Executor:
+         """Executes a plan, returning an execution result."""
+         match plan:
+             # CREATE TABLE
+-            case Plan.CreateTable(schema):
++            case Plan.CreateTable(schema, if_not_exists):
+                 name = schema.name
++                if if_not_exists and self.txn.get_table(name) is not None:
++                    return ExecutionResult.CreateTable(name)
+                 self.txn.create_table(schema)
+                 return ExecutionResult.CreateTable(name)
+ 
+@@ -81,6 +83,10 @@ class Executor:
+             # INSERT
+             case Plan.Insert(table, column_map, source_node):
+                 source = self.execute_node(source_node)
++                if not isinstance(source_node, Node.Values):
++                    # INSERT ... SELECT: evaluate the query completely before
++                    # inserting any row.
++                    source = IntoIter(list(source))
+                 count = self.insert(table, column_map, source)
+                 return ExecutionResult.Insert(count)
+ 
+diff --git a/toydb/sql/execution/json.py b/toydb/sql/execution/json.py
+index 31fb7a4..fa8a891 100644
+--- a/toydb/sql/execution/json.py
++++ b/toydb/sql/execution/json.py
+@@ -242,6 +242,10 @@ def aggregate_to_json(aggregate: Aggregate, node: Node) -> JSON:
+             name = "min"
+         case Aggregate.Sum():
+             name = "sum"
++        case Aggregate.BoolAnd():
++            name = "bool_and"
++        case Aggregate.BoolOr():
++            name = "bool_or"
+         case _:
+             panic(f"unknown aggregate {aggregate!r}")
+     return {"op": f"{name}(_)", "args": [expression_to_json(aggregate.expr(), node)]}
+@@ -297,6 +301,14 @@ def expression_to_json(expr: Expression, node: ColumnLabels) -> JSON:
+             return op("_ % _", lhs, rhs)
+         case Expression.SquareRoot(inner):
+             return op("sqrt(_)", inner)
++        case Expression.Abs(inner):
++            return op("abs(_)", inner)
++        case Expression.Length(inner):
++            return op("length(_)", inner)
++        case Expression.Upper(inner):
++            return op("upper(_)", inner)
++        case Expression.Lower(inner):
++            return op("lower(_)", inner)
+         case Expression.Subtract(lhs, rhs):
+             return op("_ - _", lhs, rhs)
+ 
+diff --git a/toydb/sql/execution/lint.py b/toydb/sql/execution/lint.py
+index e6fcf92..1596c4f 100644
+--- a/toydb/sql/execution/lint.py
++++ b/toydb/sql/execution/lint.py
+@@ -134,13 +134,15 @@ class Linter:
+                     )
+                 else:
+                     self.lint_condition(where, Scope(self.sources(table, None), types))
+-            case ast.Statement.Insert(table, columns, values):
++            case ast.Statement.Insert(table, columns, values, select):
+                 if columns is None:
+                     self.warn(
+                         "implicit_columns",
+                         "INSERT without a column list depends on the column order of "
+                         f"{format_name(table)}",
+                     )
++                if select is not None:
++                    self.lint_select(select, types)
+                 scope = Scope([], types)
+                 for row in values:
+                     for expr in row:
+diff --git a/toydb/sql/parser/ast.py b/toydb/sql/parser/ast.py
+index d70c9b9..9b5ec4c 100644
+--- a/toydb/sql/parser/ast.py
++++ b/toydb/sql/parser/ast.py
+@@ -72,7 +72,9 @@ class Statement(ABC):
+                 return [column.default for column in columns if column.default is not None]
+             case Delete(where=where):
+                 return [where] if where is not None else []
+-            case Insert(values=values):
++            case Insert(values=values, select=select):
++                if select is not None:
++                    return select.expressions()
+                 return [expr for row in values for expr in row]
+             case Update(set=set, where=where):
+                 exprs = [expr for expr in set.values() if expr is not None]
+@@ -158,6 +160,15 @@ class CreateTable(Statement):
+     """The table name."""
+     columns: list["Column"]
+     """Column specifications."""
++    if_not_exists: bool = False
++    """IF NOT EXISTS: if true, don't error if the table already exists."""
++
++    def fmt_debug(self, pretty: bool = False) -> str:
++        # The debug form omits IF NOT EXISTS when it isn't given.
++        fields: list[tuple[str, object]] = [("name", self.name), ("columns", self.columns)]
++        if self.if_not_exists:
++            fields.append(("if_not_exists", True))
++        return debug_struct("CreateTable", fields, pretty)
+ 
+ 
+ @dataclass(repr=False)
+@@ -190,6 +201,20 @@ class Insert(Statement):
+     """Columns to insert values into. If None, all columns are used."""
+     values: list[list["Expression"]]
+     """Row values to insert."""
++    select: "Select | None" = None
++    """INSERT ... SELECT: the query whose rows are inserted. Then values is
++    empty."""
++
++    def fmt_debug(self, pretty: bool = False) -> str:
++        # The debug form omits the query when there is none.
++        fields: list[tuple[str, object]] = [
++            ("table", self.table),
++            ("columns", Raw(debug_option(self.columns, pretty))),
++            ("values", self.values),
++        ]
++        if self.select is not None:
++            fields.append(("select", self.select))
++        return debug_struct("Insert", fields, pretty)
+ 
+ 
+ @dataclass(repr=False)
+diff --git a/toydb/sql/parser/format.py b/toydb/sql/parser/format.py
+index df5c512..d30588f 100644
+--- a/toydb/sql/parser/format.py
++++ b/toydb/sql/parser/format.py
+@@ -50,8 +50,9 @@ def format_statement(statement: ast.Statement) -> list[str]:
+         case ast.Statement.Explain(inner):
+             return ["EXPLAIN", *format_statement(inner)]
+ 
+-        case ast.Statement.CreateTable(name, columns):
+-            lines = [f"CREATE TABLE {format_name(name)} ("]
++        case ast.Statement.CreateTable(name, columns, if_not_exists):
++            exists = "IF NOT EXISTS " if if_not_exists else ""
++            lines = [f"CREATE TABLE {exists}{format_name(name)} ("]
+             lines += format_list([format_column(column) for column in columns])
+             return [*lines, ")"]
+         case ast.Statement.DropTable(name, if_exists):
+@@ -59,10 +60,12 @@ def format_statement(statement: ast.Statement) -> list[str]:
+ 
+         case ast.Statement.Delete(table, where):
+             return [f"DELETE FROM {format_name(table)}", *format_where(where)]
+-        case ast.Statement.Insert(table, columns, values):
++        case ast.Statement.Insert(table, columns, values, select):
+             line = f"INSERT INTO {format_name(table)}"
+             if columns is not None:
+                 line += f" ({', '.join(map(format_name, columns))})"
++            if select is not None:
++                return [line, *format_select(select)]
+             rows = [f"({format_exprs(row)})" for row in values]
+             return [f"{line} VALUES", *format_list(rows)]
+         case ast.Statement.Update(table, set, where):
+diff --git a/toydb/sql/parser/parser.py b/toydb/sql/parser/parser.py
+index b0bf9c3..62d30a5 100644
+--- a/toydb/sql/parser/parser.py
++++ b/toydb/sql/parser/parser.py
+@@ -44,9 +44,18 @@ class Peekable[T]:
+             raise item
+         return item
+ 
++    def peek2(self) -> T | None:
++        """Returns the item after the next one without consuming anything, or
++        None if there is none or it is an error."""
++        self.peek()
++        while len(self.peeked) < 2:
++            self.peeked.append(self._fetch())
++        item = self.peeked[1]
++        return None if isinstance(item, Error) else item
++
+     def next(self) -> T | None:
+         """Consumes and returns the next item, or None if exhausted."""
+-        item = self.peeked.pop() if self.peeked else self._fetch()
++        item = self.peeked.pop(0) if self.peeked else self._fetch()
+         if isinstance(item, Error):
+             raise item
+         return item
+@@ -298,6 +307,11 @@ class Parser:
+ 
+     def parse_create_table(self) -> ast.Statement:
+         """Parses a CREATE TABLE statement, after CREATE TABLE."""
++        if_not_exists = False
++        if self.next_is(Keyword.If):
++            self.expect(Keyword.Not)
++            self.expect(Keyword.Exists)
++            if_not_exists = True
+         name = self.next_ident()
+         self.expect(Token.OpenParen())
+         columns: list[ast.Column] = []
+@@ -306,7 +320,9 @@ class Parser:
+             if not self.next_is(Token.Comma()):
+                 break
+         self.expect(Token.CloseParen())
+-        return ast.Statement.CreateTable(name=name, columns=columns)
++        return ast.Statement.CreateTable(
++            name=name, columns=columns, if_not_exists=if_not_exists
++        )
+ 
+     def parse_create_table_column(self) -> ast.Column:
+         """Parses a CREATE TABLE column definition."""
+@@ -398,6 +414,11 @@ class Parser:
+                     break
+             self.expect(Token.CloseParen())
+ 
++        if self.peek() == Token.Keyword(Keyword.Select):
++            return ast.Statement.Insert(
++                table=table, columns=columns, values=[], select=self.parse_select()
++            )
++
+         self.expect(Keyword.Values)
+ 
+         values: list[list[ast.Expression]] = []
+@@ -945,6 +966,11 @@ class Parser:
+                     operator = InfixOperator.And
+                 case Token.Keyword(Keyword.Like):
+                     operator = InfixOperator.Like
++                case Token.Keyword(Keyword.Not) if self.lexer.peek2() == Token.Keyword(
++                    Keyword.Like
++                ):
++                    # NOT LIKE is two tokens: the LIKE is consumed below.
++                    operator = InfixOperator.NotLike
+                 case Token.Keyword(Keyword.Or):
+                     operator = InfixOperator.Or
+                 case Token.LessOrGreaterThan():
+@@ -967,7 +993,10 @@ class Parser:
+                     return None
+             return operator if operator.precedence() >= min_precedence else None
+ 
+-        return self.next_if_map(infix)
++        operator = self.next_if_map(infix)
++        if operator == InfixOperator.NotLike:
++            self.lexer.next()  # the LIKE after the NOT
++        return operator
+ 
+     def parse_postfix_operator_at(self, min_precedence: "Precedence") -> "PostfixOperator | None":
+         """Parses a postfix operator, if there is one and its precedence is at
+@@ -1094,6 +1123,7 @@ class InfixOperator(enum.Enum):
+     LessThan = enum.auto()  # a < b
+     LessThanOrEqual = enum.auto()  # a <= b
+     Like = enum.auto()  # a LIKE b
++    NotLike = enum.auto()  # a NOT LIKE b
+     Multiply = enum.auto()  # a * b
+     NotEqual = enum.auto()  # a != b
+     Or = enum.auto()  # a OR b
+@@ -1112,7 +1142,12 @@ class InfixOperator(enum.Enum):
+             case InfixOperator.And:
+                 return 2
+             # PrefixOperator.Not => 3
+-            case InfixOperator.Equal | InfixOperator.NotEqual | InfixOperator.Like:
++            case (
++                InfixOperator.Equal
++                | InfixOperator.NotEqual
++                | InfixOperator.Like
++                | InfixOperator.NotLike
++            ):
+                 return 4  # also PostfixOperator.Is
+             case (
+                 InfixOperator.GreaterThan
+@@ -1159,6 +1194,8 @@ class InfixOperator(enum.Enum):
+                 op = ast.Operator.LessThanOrEqual(lhs, rhs)
+             case InfixOperator.Like:
+                 op = ast.Operator.Like(lhs, rhs)
++            case InfixOperator.NotLike:
++                op = ast.Operator.Not(ast.Expression.from_operator(ast.Operator.Like(lhs, rhs)))
+             case InfixOperator.Multiply:
+                 op = ast.Operator.Multiply(lhs, rhs)
+             case InfixOperator.NotEqual:
+diff --git a/toydb/sql/planner/describe.py b/toydb/sql/planner/describe.py
+index 38d9f64..d961725 100644
+--- a/toydb/sql/planner/describe.py
++++ b/toydb/sql/planner/describe.py
+@@ -162,6 +162,8 @@ def aggregate_type(aggregate: Aggregate, source: Node) -> DataType | None:
+                     return None
+         case Aggregate.Max(expr) | Aggregate.Min(expr):
+             return expression_type(expr, source)
++        case Aggregate.BoolAnd() | Aggregate.BoolOr():
++            return DataType.Boolean
+         case _:
+             panic(f"unknown aggregate {aggregate!r}")
+ 
+@@ -171,7 +173,14 @@ def aggregate_nullable(aggregate: Aggregate) -> bool:
+     match aggregate:
+         case Aggregate.Count():
+             return False
+-        case Aggregate.Average() | Aggregate.Max() | Aggregate.Min() | Aggregate.Sum():
++        case (
++            Aggregate.Average()
++            | Aggregate.Max()
++            | Aggregate.Min()
++            | Aggregate.Sum()
++            | Aggregate.BoolAnd()
++            | Aggregate.BoolOr()
++        ):
+             return True
+         case _:
+             panic(f"unknown aggregate {aggregate!r}")
+@@ -255,6 +264,16 @@ def expression_type(expr: Expression, node: Node) -> DataType | None:
+                     return None
+         case Expression.SquareRoot(inner):
+             return Float if may_return(inner, [Integer, Float], node) else None
++        case Expression.Abs(inner):
++            match operand(inner):
++                case DataType.Integer | DataType.Float as datatype:
++                    return datatype
++                case _:
++                    return None
++        case Expression.Length(inner):
++            return Integer if may_return(inner, [String], node) else None
++        case Expression.Upper(inner) | Expression.Lower(inner):
++            return String if may_return(inner, [String], node) else None
+ 
+         case _:
+             panic(f"unknown expression {expr!r}")
+@@ -348,6 +367,10 @@ def is_nullable(expr: Expression, node: Node) -> bool:
+             | Expression.Negate(inner)
+             | Expression.Not(inner)
+             | Expression.SquareRoot(inner)
++            | Expression.Abs(inner)
++            | Expression.Length(inner)
++            | Expression.Upper(inner)
++            | Expression.Lower(inner)
+         ):
+             return is_nullable(inner, node)
+ 
+diff --git a/toydb/sql/planner/optimizer.py b/toydb/sql/planner/optimizer.py
+index 3a2221c..4d9bcba 100644
+--- a/toydb/sql/planner/optimizer.py
++++ b/toydb/sql/planner/optimizer.py
+@@ -268,6 +268,9 @@ class IndexLookup(Optimizer):
+         # Extract the lookup values and expression from the cnf list.
+         values = cnf.pop(i).into_column_values(column)
+ 
++        # Look up each distinct value only once, in order of first occurrence.
++        values = list(dict.fromkeys(values))
++
+         # Build the primary key or secondary index lookup node.
+         if column == table.primary_key:
+             node = Node.KeyLookup(table=table, keys=values, alias=alias)
+diff --git a/toydb/sql/planner/plan.py b/toydb/sql/planner/plan.py
+index ff45a53..12b514c 100644
+--- a/toydb/sql/planner/plan.py
++++ b/toydb/sql/planner/plan.py
+@@ -187,6 +187,9 @@ class CreateTable(Plan):
+     if the table already exists or the schema is invalid."""
+ 
+     schema: Table
++    if_not_exists: bool = False
++    """IF NOT EXISTS: succeed without doing anything if the table exists. Not
++    serialized: plans are not sent over the wire."""
+ 
+ 
+ @dataclass(frozen=True)
+@@ -952,6 +955,8 @@ class Aggregate(ABC):
+     Max: ClassVar[type["Max"]]
+     Min: ClassVar[type["Min"]]
+     Sum: ClassVar[type["Sum"]]
++    BoolAnd: ClassVar[type["BoolAnd"]]
++    BoolOr: ClassVar[type["BoolOr"]]
+ 
+     def format(self, node: Node) -> str:
+         match self:
+@@ -965,13 +970,25 @@ class Aggregate(ABC):
+                 return f"min({expr.display(node)})"
+             case Sum(expr):
+                 return f"sum({expr.display(node)})"
++            case BoolAnd(expr):
++                return f"bool_and({expr.display(node)})"
++            case BoolOr(expr):
++                return f"bool_or({expr.display(node)})"
+             case _:
+                 panic(f"unknown aggregate {self!r}")
+ 
+     def expr(self) -> Expression:
+         """Returns the inner expression."""
+         match self:
+-            case Average(expr) | Count(expr) | Max(expr) | Min(expr) | Sum(expr):
++            case (
++                Average(expr)
++                | Count(expr)
++                | Max(expr)
++                | Min(expr)
++                | Sum(expr)
++                | BoolAnd(expr)
++                | BoolOr(expr)
++            ):
+                 return expr
+             case _:
+                 panic(f"unknown aggregate {self!r}")
+@@ -1015,7 +1032,25 @@ class Sum(Aggregate):
+     expression: Expression
+ 
+ 
+-_AGGREGATES: tuple[type[Average | Count | Max | Min | Sum], ...] = (Average, Count, Max, Min, Sum)
++@dataclass(frozen=True)
++class BoolAnd(Aggregate):
++    expression: Expression
++
++
++@dataclass(frozen=True)
++class BoolOr(Aggregate):
++    expression: Expression
++
++
++_AGGREGATES: tuple[type[Average | Count | Max | Min | Sum | BoolAnd | BoolOr], ...] = (
++    Average,
++    Count,
++    Max,
++    Min,
++    Sum,
++    BoolAnd,
++    BoolOr,
++)
+ """The aggregate variants, in Rust declaration order (for serialization)."""
+ 
+ Aggregate.Average = Average
+@@ -1023,6 +1058,8 @@ Aggregate.Count = Count
+ Aggregate.Max = Max
+ Aggregate.Min = Min
+ Aggregate.Sum = Sum
++Aggregate.BoolAnd = BoolAnd
++Aggregate.BoolOr = BoolOr
+ 
+ 
+ class Direction(enum.Enum):
+diff --git a/toydb/sql/planner/planner.py b/toydb/sql/planner/planner.py
+index 7b55fb2..554415c 100644
+--- a/toydb/sql/planner/planner.py
++++ b/toydb/sql/planner/planner.py
+@@ -35,15 +35,15 @@ class Planner:
+     def build(self, statement: ast.Statement) -> Plan:
+         """Builds a plan for an AST statement."""
+         match self.desugar(statement):
+-            case ast.Statement.CreateTable(name, columns):
+-                return self.build_create_table(name, columns)
++            case ast.Statement.CreateTable(name, columns, if_not_exists):
++                return self.build_create_table(name, columns, if_not_exists)
+             case ast.Statement.DropTable(name, if_exists):
+                 return self.build_drop_table(name, if_exists)
+ 
+             case ast.Statement.Delete(table, where):
+                 return self.build_delete(table, where)
+-            case ast.Statement.Insert(table, columns, values):
+-                return self.build_insert(table, columns, values)
++            case ast.Statement.Insert(table, columns, values, select):
++                return self.build_insert(table, columns, values, select)
+             case ast.Statement.Update(table, set, where):
+                 return self.build_update(table, set, where)
+             case ast.Statement.Select(
+@@ -105,9 +105,11 @@ class Planner:
+                 return replace(statement, columns=columns)
+             case ast.Statement.Delete(where=where):
+                 return replace(statement, where=xform(where))
+-            case ast.Statement.Insert(values=values):
++            case ast.Statement.Insert(values=values, select=select):
+                 rows = [[f(expr) for expr in row] for row in values]
+-                return replace(statement, values=rows)
++                if select is not None:
++                    select = Planner.transform_expressions(select, f)  # type: ignore[assignment]
++                return replace(statement, values=rows, select=select)
+             case ast.Statement.Update(set=set, where=where):
+                 set = {column: xform(expr) for column, expr in set.items()}
+                 return replace(statement, set=set, where=xform(where))
+@@ -126,7 +128,9 @@ class Planner:
+             case _:
+                 return statement
+ 
+-    def build_create_table(self, name: str, columns: list[ast.Column]) -> Plan:
++    def build_create_table(
++        self, name: str, columns: list[ast.Column], if_not_exists: bool = False
++    ) -> Plan:
+         """Builds a CREATE TABLE plan."""
+         # Most schema validation happens during execution via Table.validate().
+         primary_key = next((i for i, c in enumerate(columns) if c.primary_key), None)
+@@ -157,7 +161,7 @@ class Planner:
+         schema = Table(
+             name=name, primary_key=primary_key, columns=[build_column(c) for c in columns]
+         )
+-        return Plan.CreateTable(schema=schema)
++        return Plan.CreateTable(schema=schema, if_not_exists=if_not_exists)
+ 
+     def build_drop_table(self, name: str, if_exists: bool) -> Plan:
+         """Builds a DROP TABLE plan."""
+@@ -179,6 +183,7 @@ class Planner:
+         table_name: str,
+         columns: list[str] | None,
+         values: list[list[ast.Expression]],
++        select: ast.Select | None = None,
+     ) -> Plan:
+         """Builds an INSERT plan."""
+         table = self.catalog.must_get_table(table_name)
+@@ -192,6 +197,21 @@ class Planner:
+                 if cindex in column_map:
+                     raise errinput(f"column {name} given multiple times")
+                 column_map[cindex] = vindex
++        if select is not None:
++            match self.build_select(
++                select.select,
++                select.from_,
++                select.where,
++                select.group_by,
++                select.having,
++                select.order_by,
++                select.offset,
++                select.limit,
++            ):
++                case Plan.Select(root):
++                    return Plan.Insert(table=table, column_map=column_map, source=root)
++                case plan:
++                    panic(f"unexpected plan {plan!r}")
+         scope = Scope()
+         rows = [[self.build_expression(expr, scope) for expr in exprs] for exprs in values]
+         return Plan.Insert(table=table, column_map=column_map, source=Node.Values(rows=rows))
+@@ -485,6 +505,10 @@ class Planner:
+                 return Aggregate.Max(argument)
+             case "sum":
+                 return Aggregate.Sum(argument)
++            case "bool_and":
++                return Aggregate.BoolAnd(argument)
++            case "bool_or":
++                return Aggregate.BoolOr(argument)
+             case _:
+                 raise errinput(f"unknown aggregate function {name}")
+ 
+@@ -493,7 +517,7 @@ class Planner:
+         """Checks whether a given AST expression is an aggregate function."""
+         match expr:
+             case ast.Expression.Function(name, _):
+-                return name in ("avg", "count", "max", "min", "sum")
++                return name in ("avg", "count", "max", "min", "sum", "bool_and", "bool_or")
+         return False
+ 
+     @staticmethod
+@@ -609,6 +633,14 @@ class Planner:
+                     # NB: aggregate functions are processed above.
+                     case ("sqrt", 1):
+                         return Expression.SquareRoot(build(args[0]))
++                    case ("abs", 1):
++                        return Expression.Abs(build(args[0]))
++                    case ("length", 1):
++                        return Expression.Length(build(args[0]))
++                    case ("upper", 1):
++                        return Expression.Upper(build(args[0]))
++                    case ("lower", 1):
++                        return Expression.Lower(build(args[0]))
+                     case (name, n):
+                         raise errinput(f"unknown function {name} with {n} arguments")
+             case ast.Expression.Operator(op):
+diff --git a/toydb/sql/types/expression.py b/toydb/sql/types/expression.py
+index 80e4405..eb54b55 100644
+--- a/toydb/sql/types/expression.py
++++ b/toydb/sql/types/expression.py
+@@ -48,6 +48,10 @@ class Expression(ABC):
+     SquareRoot: ClassVar[type["SquareRoot"]]
+     Subtract: ClassVar[type["Subtract"]]
+     Like: ClassVar[type["Like"]]
++    Abs: ClassVar[type["Abs"]]
++    Length: ClassVar[type["Length"]]
++    Upper: ClassVar[type["Upper"]]
++    Lower: ClassVar[type["Lower"]]
+ 
+     def __str__(self) -> str:
+         """NB: this can't look up column labels, and will print numeric column
+@@ -80,7 +84,15 @@ class Expression(ABC):
+                 expr.serialize(serializer)
+                 value.serialize(serializer)
+             case (
+-                Not(expr) | Factorial(expr) | Identity(expr) | Negate(expr) | SquareRoot(expr)
++                Not(expr)
++                | Factorial(expr)
++                | Identity(expr)
++                | Negate(expr)
++                | SquareRoot(expr)
++                | Abs(expr)
++                | Length(expr)
++                | Upper(expr)
++                | Lower(expr)
+             ):
+                 serializer.serialize_newtype_variant(index)
+                 expr.serialize(serializer)
+@@ -117,7 +129,7 @@ class Expression(ABC):
+             return Column(deserializer.deserialize_u64())
+         if variant is Is:
+             return Is(Expression.deserialize(deserializer), Value.deserialize(deserializer))
+-        if variant in (Not, Factorial, Identity, Negate, SquareRoot):
++        if variant in (Not, Factorial, Identity, Negate, SquareRoot, Abs, Length, Upper, Lower):
+             return variant(Expression.deserialize(deserializer))  # type: ignore[call-arg]
+         lhs = Expression.deserialize(deserializer)
+         rhs = Expression.deserialize(deserializer)
+@@ -314,6 +326,42 @@ class Expression(ABC):
+                         raise errinput(f"can't take square root of {value}")
+             case Subtract(lhs, rhs):
+                 return lhs.evaluate(row).checked_sub(rhs.evaluate(row))
++            case Abs(expr):
++                match expr.evaluate(row):
++                    case Integer(i):
++                        if i == I64_MIN:
++                            raise errinput("integer overflow")
++                        return Integer(abs(i))
++                    case Float(f):
++                        return Float(abs(f))
++                    case Null():
++                        return Null()
++                    case value:
++                        raise errinput(f"can't take absolute value of {value}")
++            case Length(expr):
++                match expr.evaluate(row):
++                    case String(s):
++                        return Integer(len(s))
++                    case Null():
++                        return Null()
++                    case value:
++                        raise errinput(f"can't take length of {value}")
++            case Upper(expr):
++                match expr.evaluate(row):
++                    case String(s):
++                        return String(s.upper())
++                    case Null():
++                        return Null()
++                    case value:
++                        raise errinput(f"can't uppercase {value}")
++            case Lower(expr):
++                match expr.evaluate(row):
++                    case String(s):
++                        return String(s.lower())
++                    case Null():
++                        return Null()
++                    case value:
++                        raise errinput(f"can't lowercase {value}")
+ 
+             # LIKE pattern matching, using _ and % as single- and
+             # multi-character wildcards. Inputs must be strings. NULLs yield
+@@ -364,6 +412,10 @@ class Expression(ABC):
+                 | Negate(expr)
+                 | Not(expr)
+                 | SquareRoot(expr)
++                | Abs(expr)
++                | Length(expr)
++                | Upper(expr)
++                | Lower(expr)
+             ):
+                 return expr.walk(visitor)
+ 
+@@ -417,6 +469,14 @@ class Expression(ABC):
+                 expr = Remainder(xform(lhs), xform(rhs))
+             case SquareRoot(inner):
+                 expr = SquareRoot(xform(inner))
++            case Abs(inner):
++                expr = Abs(xform(inner))
++            case Length(inner):
++                expr = Length(xform(inner))
++            case Upper(inner):
++                expr = Upper(xform(inner))
++            case Lower(inner):
++                expr = Lower(xform(inner))
+             case Subtract(lhs, rhs):
+                 expr = Subtract(xform(lhs), xform(rhs))
+ 
+@@ -730,6 +790,34 @@ class Like(Expression):
+     rhs: Expression
+ 
+ 
++@dataclass(frozen=True, repr=False)
++class Abs(Expression):
++    """abs(a): the absolute value of a number."""
++
++    expr: Expression
++
++
++@dataclass(frozen=True, repr=False)
++class Length(Expression):
++    """length(a): the number of characters in a string."""
++
++    expr: Expression
++
++
++@dataclass(frozen=True, repr=False)
++class Upper(Expression):
++    """upper(a): converts a string to upper case."""
++
++    expr: Expression
++
++
++@dataclass(frozen=True, repr=False)
++class Lower(Expression):
++    """lower(a): converts a string to lower case."""
++
++    expr: Expression
++
++
+ # The variants in Rust declaration order, which determines their encoding.
+ _VARIANTS: tuple[type[Expression], ...] = (
+     Constant,
+@@ -752,6 +840,10 @@ _VARIANTS: tuple[type[Expression], ...] = (
+     SquareRoot,
+     Subtract,
+     Like,
++    Abs,
++    Length,
++    Upper,
++    Lower,
+ )
+ 
+ for _variant in _VARIANTS:
+@@ -833,6 +925,14 @@ class ExpressionDisplay:
+                 output = f"{group(lhs)} % {group(rhs)}"
+             case SquareRoot(expr):
+                 output = f"sqrt({group(expr)})"
++            case Abs(expr):
++                output = f"abs({group(expr)})"
++            case Length(expr):
++                output = f"length({group(expr)})"
++            case Upper(expr):
++                output = f"upper({group(expr)})"
++            case Lower(expr):
++                output = f"lower({group(expr)})"
+             case Subtract(lhs, rhs):
+                 output = f"{group(lhs)} - {group(rhs)}"
+ 
+@@ -850,7 +950,7 @@ class ExpressionDisplay:
+     def precedence(expr: Expression) -> int:
+         """Precedence levels for () grouping. Matches the parser."""
+         match expr:
+-            case Column() | Constant() | SquareRoot():
++            case Column() | Constant() | SquareRoot() | Abs() | Length() | Upper() | Lower():
+                 return 11
+             case Identity() | Negate():
+                 return 10
+diff --git a/tests/e2e/scripts/task/extra b/tests/e2e/scripts/task/extra
+new file mode 100644
+index 0000000..ef6d94e
+--- /dev/null
++++ b/tests/e2e/scripts/task/extra
+@@ -0,0 +1,16 @@
++cluster nodes=3
++---
++ok
++
++c1:> CREATE TABLE IF NOT EXISTS t (id INT PRIMARY KEY, v INT)
++c1:> INSERT INTO t VALUES (1, 10), (2, 20)
++c2:> CREATE TABLE IF NOT EXISTS t (id INT PRIMARY KEY)
++c2:> CREATE TABLE IF NOT EXISTS u (id INT PRIMARY KEY, v INT)
++c2:> INSERT INTO u SELECT id, v * 2 FROM t
++c3:> SELECT * FROM u ORDER BY id
++c3:> BEGIN READ ONLY
++c3:> CREATE TABLE IF NOT EXISTS u (id INT PRIMARY KEY)
++c3:> ROLLBACK
++---
++c3: 1, 20
++c3: 2, 40
+diff --git a/tests/sql/testscripts/task/extra b/tests/sql/testscripts/task/extra
+new file mode 100644
+index 0000000..be7effe
+--- /dev/null
++++ b/tests/sql/testscripts/task/extra
+@@ -0,0 +1,59 @@
++> CREATE TABLE p (id INT PRIMARY KEY, name STRING, delta INT, f BOOLEAN, v STRING INDEX)
++> INSERT INTO p VALUES (1,'Ann',-3,TRUE,'a'),(2,'bob',4,NULL,'b'),(3,'Cy',5,FALSE,'a')
++> CREATE TABLE dst (id INT PRIMARY KEY, name STRING NOT NULL, score INT UNIQUE)
++> CREATE TABLE d (id INT PRIMARY KEY, n INT DEFAULT 1 NOT NULL, b BOOLEAN DEFAULT 'abc' NOT LIKE 'a%' NOT NULL, c BOOLEAN DEFAULT 'abc' NOT LIKE 'x%' NULL, m INT DEFAULT ABS(-7))
++schema d
++---
++CREATE TABLE d (
++  id INTEGER PRIMARY KEY,
++  n INTEGER NOT NULL DEFAULT 1,
++  b BOOLEAN NOT NULL DEFAULT FALSE,
++  c BOOLEAN DEFAULT TRUE,
++  m INTEGER DEFAULT 7
++)
++
++[plan]> SELECT id FROM p WHERE name NOT LIKE 'a%'
++[plan]> SELECT name NOT LIKE 'b%' AND id > 0 FROM p
++[plan]> SELECT -abs(delta), abs(delta + 1), length(lower(name)) * 2 FROM p WHERE LENGTH(name) > ABS(-3)
++[plan]> SELECT name, bool_and(f), bool_or(delta > 3) FROM p GROUP BY name HAVING bool_or(delta>3) ORDER BY bool_and(f)
++[plan]> SELECT id FROM p WHERE v = 'a' OR v = 'c' OR v = 'a' OR v IS NULL
++[plan]> SELECT id FROM p WHERE id = 3 OR id = 1 OR id = 3 OR id = 1
++[plan]> DELETE FROM p WHERE id = 5 OR id = 5
++[plan]> INSERT INTO dst (id, name) SELECT id + 200, name FROM p ORDER BY delta DESC LIMIT 1
++[plan]> CREATE TABLE IF NOT EXISTS p (id INT PRIMARY KEY)
++---
++Projection: p.id
++└─ Scan: p (NOT p.name LIKE 'a%')
++1
++2
++3
++Projection: NOT p.name LIKE 'b%' AND p.id > 0
++└─ Scan: p
++TRUE
++FALSE
++TRUE
++Projection: -abs(p.delta), abs((p.delta + 1)), length(lower(p.name)) * 2
++└─ Scan: p (length(p.name) > 3)
++Order: #1 asc
++└─ Filter: #2
++   └─ Aggregate: p.name, bool_and(p.f), bool_or(p.delta > 3)
++      └─ Scan: p
++'bob', NULL, TRUE
++'Cy', FALSE, TRUE
++Projection: p.id
++└─ IndexLookup: p.v ('a', 'c', NULL)
++1
++3
++Projection: p.id
++└─ KeyLookup: p (3, 1)
++3
++1
++Delete: p
++└─ KeyLookup: p (5)
++Insert: dst
++└─ Remap: #0, p.name (dropped: p.delta)
++   └─ Limit: 1
++      └─ Order: p.delta desc
++         └─ Projection: p.id + 200, p.name, p.delta
++            └─ Scan: p
++CreateTable: p

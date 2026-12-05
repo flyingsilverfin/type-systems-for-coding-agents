@@ -1,0 +1,240 @@
+diff --git a/src/sql/parser/lexer.rs b/src/sql/parser/lexer.rs
+index 7c89259..81c18bd 100644
+--- a/src/sql/parser/lexer.rs
++++ b/src/sql/parser/lexer.rs
+@@ -91,6 +91,7 @@ pub enum Keyword {
+     As,
+     Asc,
+     Begin,
++    Between,
+     Bool,
+     Boolean,
+     By,
+@@ -113,6 +114,7 @@ pub enum Keyword {
+     Having,
+     If,
+     Import,
++    In,
+     Index,
+     Infinity,
+     Inner,
+@@ -177,6 +179,7 @@ impl TryFrom<&str> for Keyword {
+             "asc" => Self::Asc,
+             "and" => Self::And,
+             "begin" => Self::Begin,
++            "between" => Self::Between,
+             "bool" => Self::Bool,
+             "boolean" => Self::Boolean,
+             "by" => Self::By,
+@@ -199,6 +202,7 @@ impl TryFrom<&str> for Keyword {
+             "having" => Self::Having,
+             "if" => Self::If,
+             "import" => Self::Import,
++            "in" => Self::In,
+             "index" => Self::Index,
+             "infinity" => Self::Infinity,
+             "inner" => Self::Inner,
+@@ -261,6 +265,7 @@ impl Display for Keyword {
+             Self::Asc => "ASC",
+             Self::And => "AND",
+             Self::Begin => "BEGIN",
++            Self::Between => "BETWEEN",
+             Self::Bool => "BOOL",
+             Self::Boolean => "BOOLEAN",
+             Self::By => "BY",
+@@ -283,6 +288,7 @@ impl Display for Keyword {
+             Self::Having => "HAVING",
+             Self::If => "IF",
+             Self::Import => "IMPORT",
++            Self::In => "IN",
+             Self::Index => "INDEX",
+             Self::Infinity => "INFINITY",
+             Self::Inner => "INNER",
+@@ -339,6 +345,7 @@ impl Display for Keyword {
+ /// lexical tokens (e.g. keyword, number, string, etc), which are passed on to
+ /// the SQL parser. In doing so, it strips away basic syntactic noise such as
+ /// whitespace, case, and quotes, and performs initial symbol validation.
++#[derive(Clone)]
+ pub struct Lexer<'a> {
+     chars: Peekable<Chars<'a>>,
+ }
+diff --git a/src/sql/parser/parser.rs b/src/sql/parser/parser.rs
+index 8bded4a..0798afa 100644
+--- a/src/sql/parser/parser.rs
++++ b/src/sql/parser/parser.rs
+@@ -16,6 +16,10 @@ use crate::sql::types::DataType;
+ /// the planner.
+ pub struct Parser<'a> {
+     pub lexer: Peekable<Lexer<'a>>,
++    /// True while parsing a column's DEFAULT expression at the top level, where
++    /// a NOT that isn't followed by BETWEEN or IN starts the next column
++    /// constraint (e.g. NOT NULL) instead of continuing the expression.
++    column_default: bool,
+ }
+ 
+ impl Parser<'_> {
+@@ -45,7 +49,7 @@ impl Parser<'_> {
+ 
+     /// Creates a new parser for the given raw SQL string.
+     fn new(input: &str) -> Parser<'_> {
+-        Parser { lexer: Lexer::new(input).peekable() }
++        Parser { lexer: Lexer::new(input).peekable(), column_default: false }
+     }
+ 
+     /// Fetches the next lexer token, or errors if none is found.
+@@ -246,7 +250,12 @@ impl Parser<'_> {
+                     }
+                     column.nullable = Some(false)
+                 }
+-                Keyword::Default => column.default = Some(self.parse_expression()?),
++                Keyword::Default => {
++                    let prev = std::mem::replace(&mut self.column_default, true);
++                    let default = self.parse_expression();
++                    self.column_default = prev;
++                    column.default = Some(default?);
++                }
+                 Keyword::Unique => column.unique = true,
+                 Keyword::Index => column.index = true,
+                 Keyword::References => column.references = Some(self.next_ident()?),
+@@ -602,7 +611,7 @@ impl Parser<'_> {
+     /// * 1: OR
+     /// * 2: AND
+     /// * 3: NOT
+-    /// * 4: =, !=, LIKE, IS
++    /// * 4: =, !=, LIKE, IS, BETWEEN, IN
+     /// * 5: <, <=, >, >=
+     /// * 6: +, -
+     /// * 7: *, /, %
+@@ -697,7 +706,15 @@ impl Parser<'_> {
+         // The right-hand side expression parsing will recursively apply any
+         // infix operators at or above this operator's precedence to the
+         // right-hand side.
+-        while let Some(infix) = self.parse_infix_operator_at(min_precedence) {
++        loop {
++            // BETWEEN and IN have the same precedence as =, and are left-associative.
++            if let Some((keyword, negated)) = self.parse_membership_at(min_precedence)? {
++                lhs = self.parse_membership(lhs, keyword, negated)?;
++                continue;
++            }
++            let Some(infix) = self.parse_infix_operator_at(min_precedence) else {
++                break;
++            };
+             let next_precedence = infix.precedence() + infix.associativity();
+             let rhs = self.parse_expression_at(next_precedence)?;
+             lhs = infix.into_expression(lhs, rhs);
+@@ -712,6 +729,97 @@ impl Parser<'_> {
+         Ok(lhs)
+     }
+ 
++    /// Parses an expression that is nested in brackets, function arguments or
++    /// an IN list. A column DEFAULT expression can't be followed by a column
++    /// constraint inside these, so NOT is never left for one here.
++    fn parse_nested_expression(&mut self) -> Result<ast::Expression> {
++        let prev = std::mem::replace(&mut self.column_default, false);
++        let expr = self.parse_expression();
++        self.column_default = prev;
++        expr
++    }
++
++    /// Returns the token after the next one, without consuming anything.
++    fn peek_second(&self) -> Result<Option<Token>> {
++        let mut ahead = self.lexer.clone();
++        ahead.next();
++        ahead.next().transpose()
++    }
++
++    /// Parses the start of a BETWEEN or IN predicate, if one comes next and its
++    /// precedence is at least min_precedence. Consumes the keyword and any NOT
++    /// before it, and returns the keyword and whether it was negated.
++    fn parse_membership_at(
++        &mut self,
++        min_precedence: Precedence,
++    ) -> Result<Option<(Keyword, bool)>> {
++        if min_precedence > 4 {
++            return Ok(None);
++        }
++        match self.peek()? {
++            Some(Token::Keyword(keyword @ (Keyword::Between | Keyword::In))) => {
++                let keyword = *keyword;
++                self.next()?;
++                Ok(Some((keyword, false)))
++            }
++            Some(Token::Keyword(Keyword::Not)) => match self.peek_second()? {
++                Some(Token::Keyword(keyword @ (Keyword::Between | Keyword::In))) => {
++                    self.next()?;
++                    self.next()?;
++                    Ok(Some((keyword, true)))
++                }
++                // In a column DEFAULT, the NOT starts the next column constraint.
++                _ if self.column_default => Ok(None),
++                // Anything else after an operand is a syntax error.
++                _ => {
++                    self.next()?;
++                    let token = self.next()?;
++                    errinput!("unexpected token {token}")
++                }
++            },
++            _ => Ok(None),
++        }
++    }
++
++    /// Parses the rest of a BETWEEN or IN predicate after its keyword, and
++    /// returns the equivalent expression, following the definition in the
++    /// language reference: `x BETWEEN a AND b` is `x >= a AND x <= b`, and
++    /// `x IN (e1, ..., eN)` is `x = e1 OR ... OR x = eN`, with NOT wrapped
++    /// around the whole thing.
++    fn parse_membership(
++        &mut self,
++        lhs: ast::Expression,
++        keyword: Keyword,
++        negated: bool,
++    ) -> Result<ast::Expression> {
++        // The bounds and list elements parse like the right-hand side of =.
++        let expr = match keyword {
++            Keyword::Between => {
++                let low = self.parse_expression_at(5)?;
++                self.expect(Keyword::And.into())?;
++                let high = self.parse_expression_at(5)?;
++                ast::Operator::And(
++                    ast::Operator::GreaterThanOrEqual(Box::new(lhs.clone()), Box::new(low)).into(),
++                    ast::Operator::LessThanOrEqual(Box::new(lhs), Box::new(high)).into(),
++                )
++                .into()
++            }
++            _ => {
++                self.expect(Token::OpenParen)?;
++                let mut list = vec![self.parse_nested_expression()?];
++                while self.next_is(Token::Comma) {
++                    list.push(self.parse_nested_expression()?);
++                }
++                self.expect(Token::CloseParen)?;
++                list.into_iter()
++                    .map(|item| ast::Operator::Equal(Box::new(lhs.clone()), Box::new(item)).into())
++                    .reduce(|a, b| ast::Operator::Or(Box::new(a), Box::new(b)).into())
++                    .expect("list has at least one element")
++            }
++        };
++        Ok(if negated { ast::Operator::Not(Box::new(expr)).into() } else { expr })
++    }
++
+     /// Parses an expression atom. This is either:
+     ///
+     /// * A literal value.
+@@ -742,7 +850,7 @@ impl Parser<'_> {
+                     if !args.is_empty() {
+                         self.expect(Token::Comma)?;
+                     }
+-                    args.push(self.parse_expression()?);
++                    args.push(self.parse_nested_expression()?);
+                 }
+                 ast::Expression::Function(name, args)
+             }
+@@ -755,7 +863,7 @@ impl Parser<'_> {
+ 
+             // Parenthesized expression.
+             Token::OpenParen => {
+-                let expr = self.parse_expression()?;
++                let expr = self.parse_nested_expression()?;
+                 self.expect(Token::CloseParen)?;
+                 expr
+             }

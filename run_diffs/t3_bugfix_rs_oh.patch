@@ -1,0 +1,259 @@
+diff --git a/src/sql/engine/local.rs b/src/sql/engine/local.rs
+index 5bac697..172b837 100644
+--- a/src/sql/engine/local.rs
++++ b/src/sql/engine/local.rs
+@@ -170,8 +170,7 @@ impl<E: storage::Engine> Transaction<E> {
+                 let references = t
+                     .columns
+                     .iter()
+-                    .position(|c| c.references.as_deref() == Some(table))
+-                    .into_iter()
++                    .positions(|c| c.references.as_deref() == Some(table))
+                     .collect_vec();
+                 (t, references)
+             })
+diff --git a/src/sql/execution/executor.rs b/src/sql/execution/executor.rs
+index cf7a8f5..9c1f7de 100644
+--- a/src/sql/execution/executor.rs
++++ b/src/sql/execution/executor.rs
+@@ -236,7 +236,7 @@ impl<'a, T: Transaction> Executor<'a, T> {
+         let mut rows = Vec::new();
+         while let Some(values) = source.next().transpose()? {
+             // Fast path: the row already has a value for every column.
+-            if values.len() == table.columns.len() {
++            if column_map.is_none() && values.len() == table.columns.len() {
+                 rows.push(values);
+                 continue;
+             }
+diff --git a/src/sql/execution/join.rs b/src/sql/execution/join.rs
+index c1623e6..aa21677 100644
+--- a/src/sql/execution/join.rs
++++ b/src/sql/execution/join.rs
+@@ -158,10 +158,12 @@ impl HashJoiner {
+ 
+         // Find the next left row to join with.
+         while let Some(left) = self.left.next().transpose()? {
+-            if left[self.left_column].is_undefined() {
+-                continue; // undefined will never match anything
+-            }
+-            if let Some(right) = self.right.get(&left[self.left_column]).cloned() {
++            // Undefined values (NULL and NaN) never match anything.
++            let matches = match &left[self.left_column] {
++                value if value.is_undefined() => None,
++                value => self.right.get(value).cloned(),
++            };
++            if let Some(right) = matches {
+                 // Join with all right matches and stash them in pending.
+                 self.pending = Box::new(
+                     right
+diff --git a/src/sql/planner/optimizer.rs b/src/sql/planner/optimizer.rs
+index e63635c..b72e686 100644
+--- a/src/sql/planner/optimizer.rs
++++ b/src/sql/planner/optimizer.rs
+@@ -75,9 +75,9 @@ impl ConstantFolding {
+                 (Constant(Boolean(true)), _) | (_, Constant(Boolean(true))) => {
+                     Constant(Boolean(true))
+                 }
+-                // If either side of an OR is false, the OR is redundant.
+-                (Constant(Boolean(false) | Null), expr)
+-                | (expr, Constant(Boolean(false) | Null)) => expr,
++                // If either side of an OR is false, the OR is redundant. This
++                // does not hold for NULL: x OR NULL is NULL when x is false.
++                (Constant(Boolean(false)), expr) | (expr, Constant(Boolean(false))) => expr,
+                 (lhs, rhs) => Or(lhs.into(), rhs.into()),
+             },
+ 
+@@ -219,7 +219,9 @@ impl FilterPushdown {
+             if let Some(expr) = left_lookups.get(&l).map(|i| push_left[*i].clone()) {
+                 push_right.push(expr.replace_column(l, r));
+             }
+-            if let Some(expr) = right_lookups.get(&r).map(|i| push_right[*i].clone()) {
++            // For outer joins, the left rows must be emitted even when they
++            // don't match the right lookup, so don't copy it to the left.
++            if !outer && let Some(expr) = right_lookups.get(&r).map(|i| push_right[*i].clone()) {
+                 push_left.push(expr.replace_column(r, l));
+             }
+         }
+@@ -413,11 +415,14 @@ impl ShortCircuit {
+             //
+             // NB: does not short-circuit aggregation, since an aggregation over 0
+             // rows should produce a result.
++            //
++            // NB: an outer join emits its left rows even if the right side is
++            // empty, so only an empty left side short-circuits it.
+             Node::Filter { source, .. }
+             | Node::HashJoin { left: source, .. }
+-            | Node::HashJoin { right: source, .. }
++            | Node::HashJoin { right: source, outer: false, .. }
+             | Node::NestedLoopJoin { left: source, .. }
+-            | Node::NestedLoopJoin { right: source, .. }
++            | Node::NestedLoopJoin { right: source, outer: false, .. }
+             | Node::Offset { source, .. }
+             | Node::Order { source, .. }
+             | Node::Projection { source, .. }
+diff --git a/src/sql/testscripts/task/bugfix_extra b/src/sql/testscripts/task/bugfix_extra
+new file mode 100644
+index 0000000..f1dbc96
+--- /dev/null
++++ b/src/sql/testscripts/task/bugfix_extra
+@@ -0,0 +1,160 @@
++> CREATE TABLE city (id INT PRIMARY KEY, name STRING, country STRING)
++> CREATE TABLE flight (id INT PRIMARY KEY, origin INT REFERENCES city, dest INT REFERENCES city, direct BOOLEAN)
++> INSERT INTO city (id, country, name) VALUES (1, 'Norway', 'Oslo'), (2, 'Italy', 'Rome')
++> INSERT INTO flight VALUES (10, 1, 2, FALSE), (11, NULL, 1, TRUE)
++---
++ok
++
++> CREATE TABLE q (id INT PRIMARY KEY, name STRING)
++> INSERT INTO q (name, id) VALUES ('x', 1)
++!> INSERT INTO q (name, id) VALUES (2, 'y')
++!> INSERT INTO q (id) VALUES (3, 'z')
++> SELECT * FROM q
++---
++Error: invalid input: invalid datatype STRING for INTEGER column id
++Error: invalid input: column and value counts do not match
++1, 'x'
++
++> CREATE TABLE person (id INT PRIMARY KEY, name STRING, nick STRING, age INT)
++!> INSERT INTO person (name, id, nick, age) VALUES (7, 'Grace', 'g', 1)
++!> INSERT INTO person (name, id, nick, age) VALUES (7, 'Grace', 'g', 1, 5)
++---
++Error: invalid input: invalid datatype STRING for INTEGER column id
++Error: invalid input: too many values for table person
++
++> SELECT id, direct OR NULL FROM flight
++> SELECT id FROM flight WHERE NOT (direct OR NULL)
++> SELECT id, (direct OR NULL) IS NULL, NOT (direct OR NULL), direct OR NULL = 1, direct OR 1 + NULL > 0, NULL AND TRUE OR direct FROM flight
++!> SELECT id OR NULL FROM flight
++!> SELECT id FROM flight WHERE NULL OR id
++> SELECT direct OR NULL, COUNT(*) FROM flight GROUP BY direct OR NULL
++> SELECT id FROM flight ORDER BY direct OR NULL, id DESC
++[plan]> SELECT id FROM flight WHERE direct OR NULL
++---
++10, NULL
++11, TRUE
++10, TRUE, NULL, NULL, NULL, NULL
++11, FALSE, FALSE, TRUE, TRUE, TRUE
++Error: invalid input: can't OR 10 and NULL
++Error: invalid input: can't OR NULL and 10
++NULL, 1
++TRUE, 1
++10
++11
++Projection: flight.id
++└─ Scan: flight (flight.direct OR NULL)
++11
++
++> SELECT flight.id, city.name FROM flight LEFT JOIN city ON flight.origin = city.id
++> SELECT flight.id, city.name FROM flight LEFT JOIN city ON city.id = flight.origin
++> SELECT COUNT(*) FROM flight LEFT JOIN city ON flight.origin = city.id
++> SELECT flight.id, city.name FROM flight LEFT JOIN city ON flight.origin = city.id AND city.name != 'Rome'
++[plan]> SELECT flight.id, city.name FROM flight LEFT JOIN city ON flight.origin = city.id AND city.id = 1
++[plan]> SELECT flight.id, city.name FROM flight LEFT JOIN city ON flight.origin = city.id AND city.id = NULL
++> SELECT * FROM city RIGHT JOIN flight ON flight.origin = city.id
++> SELECT * FROM flight f LEFT JOIN city a ON f.origin = a.id LEFT JOIN city b ON a.id = b.id
++---
++10, 'Oslo'
++11, NULL
++10, 'Oslo'
++11, NULL
++2
++10, 'Oslo'
++11, NULL
++Projection: flight.id, city.name
++└─ HashJoin: outer on flight.origin = city.id
++   ├─ Scan: flight
++   └─ KeyLookup: city (1)
++10, 'Oslo'
++11, NULL
++Projection: flight.id, city.name
++└─ HashJoin: outer on flight.origin = city.id
++   ├─ Scan: flight
++   └─ Nothing
++10, NULL
++11, NULL
++1, 'Oslo', 'Norway', 10, 1, 2, FALSE
++NULL, NULL, NULL, 11, NULL, 1, TRUE
++10, 1, 2, FALSE, 1, 'Oslo', 'Norway', 1, 'Oslo', 'Norway'
++11, NULL, 1, TRUE, NULL, NULL, NULL, NULL, NULL, NULL
++
++!> DELETE FROM city WHERE id = 2
++!> UPDATE city SET id = 9 WHERE id = 2
++> UPDATE flight SET dest = NULL WHERE id = 10
++> DELETE FROM city WHERE id = 2
++---
++Error: invalid input: row referenced by flight.id=10
++Error: invalid input: row referenced by flight.id=10
++
++> INSERT INTO city VALUES (3, 'Paris', 'France')
++> INSERT INTO flight VALUES (12, 3, 3, NULL)
++[plan]> SELECT flight.id, city.name FROM flight LEFT JOIN city ON flight.origin = city.id AND city.id = 1
++[plan]> SELECT flight.id, city.name FROM flight LEFT JOIN city ON flight.origin = city.id AND city.id = NULL
++[plan]> SELECT flight.id, city.name FROM flight LEFT JOIN city ON flight.origin = city.id AND city.id = 1 OR city.id = 3 AND flight.origin = city.id
++[plan]> SELECT flight.id, city.name FROM city RIGHT JOIN flight ON flight.origin = city.id AND city.id = 3
++---
++Projection: flight.id, city.name
++└─ HashJoin: outer on flight.origin = city.id
++   ├─ Scan: flight
++   └─ KeyLookup: city (1)
++10, 'Oslo'
++11, NULL
++12, NULL
++Projection: flight.id, city.name
++└─ HashJoin: outer on flight.origin = city.id
++   ├─ Scan: flight
++   └─ Nothing
++10, NULL
++11, NULL
++12, NULL
++Projection: flight.id, city.name
++└─ NestedLoopJoin: outer on (flight.origin = city.id OR city.id = 3) AND (flight.origin = city.id OR flight.origin = city.id) AND (city.id = 1 OR flight.origin = city.id)
++   ├─ Scan: flight
++   └─ KeyLookup: city (1, 3)
++10, 'Oslo'
++11, NULL
++12, 'Paris'
++Projection: flight.id, city.name
++└─ Remap: city.id, city.name, city.country, flight.id, flight.origin, flight.dest, flight.direct
++   └─ HashJoin: outer on flight.origin = city.id
++      ├─ Scan: flight
++      └─ KeyLookup: city (3)
++10, NULL
++11, NULL
++12, 'Paris'
++
++> CREATE TABLE emp (id INT PRIMARY KEY, boss INT REFERENCES emp, mentor INT REFERENCES emp)
++> INSERT INTO emp VALUES (1, NULL, NULL), (2, 1, NULL), (3, NULL, 2), (4, NULL, 4), (5, 4, 5)
++> UPDATE emp SET boss = 5 WHERE id = 4
++!> DELETE FROM emp WHERE id = 2
++!> UPDATE emp SET id = 9 WHERE id = 2
++!> DELETE FROM emp WHERE id = 1 OR id = 2
++> DELETE FROM emp WHERE id = 4 OR id = 5
++> DELETE FROM emp WHERE id = 3
++> DELETE FROM emp WHERE id = 2
++> SELECT * FROM emp
++---
++Error: invalid input: row referenced by emp.id=3
++Error: invalid input: row referenced by emp.id=3
++Error: invalid input: row referenced by emp.id=3
++1, NULL, NULL
++
++> CREATE TABLE f1 (id INT PRIMARY KEY, x FLOAT)
++> CREATE TABLE f2 (id INT PRIMARY KEY, y FLOAT)
++> INSERT INTO f1 VALUES (1, NaN), (2, NULL), (3, 1.0)
++> INSERT INTO f2 VALUES (1, NaN), (2, NULL), (3, 1.0)
++> SELECT * FROM f1 LEFT JOIN f2 ON f1.x = f2.y
++> SELECT * FROM f1 RIGHT JOIN f2 ON f2.y = f1.x
++> SELECT * FROM f1 LEFT JOIN f2 ON f1.x = f2.y AND f2.id > 0
++> SELECT * FROM f1 JOIN f2 ON f1.x = f2.y
++---
++1, NaN, NULL, NULL
++2, NULL, NULL, NULL
++3, 1.0, 3, 1.0
++NULL, NULL, 1, NaN
++NULL, NULL, 2, NULL
++3, 1.0, 3, 1.0
++1, NaN, NULL, NULL
++2, NULL, NULL, NULL
++3, 1.0, 3, 1.0
++3, 1.0, 3, 1.0

@@ -1,0 +1,372 @@
+diff --git a/tests/sql/parser/test_lexer.py b/tests/sql/parser/test_lexer.py
+index b11a5cb..b3637a3 100644
+--- a/tests/sql/parser/test_lexer.py
++++ b/tests/sql/parser/test_lexer.py
+@@ -254,7 +254,7 @@ class TestLexer(unittest.TestCase):
+     def test_keywords(self) -> None:
+         """All keywords are lexed case-insensitively, display as uppercase,
+         and can't be used as identifiers unless quoted."""
+-        self.assertEqual(len(Keyword), 66)
++        self.assertEqual(len(Keyword), 71)
+         for keyword in Keyword:
+             with self.subTest(keyword=keyword):
+                 self.assertEqual(Keyword.try_from(keyword.value), keyword)
+diff --git a/toydb/sql/parser/ast.py b/toydb/sql/parser/ast.py
+index 9cce5ee..a516ce8 100644
+--- a/toydb/sql/parser/ast.py
++++ b/toydb/sql/parser/ast.py
+@@ -267,6 +267,7 @@ class Expression(ABC):
+     Literal: ClassVar[type["ExpressionLiteral"]]
+     Function: ClassVar[type["Function"]]
+     Operator: ClassVar[type["ExpressionOperator"]]
++    Case: ClassVar[type["ExpressionCase"]]
+ 
+     def __repr__(self) -> str:
+         return debug(self)
+@@ -310,6 +311,10 @@ class Expression(ABC):
+             case Function(_, exprs):
+                 return any(expr.walk(visitor) for expr in exprs)
+ 
++            case ExpressionCase(operand, branches, default):
++                parts = [operand, *(p for branch in branches for p in branch), default]
++                return all(part.walk(visitor) for part in parts if part is not None)
++
+             case All() | ExpressionColumn() | ExpressionLiteral():
+                 return True
+ 
+@@ -366,6 +371,12 @@ class Expression(ABC):
+                 for arg in args:
+                     arg.collect(visitor, exprs)
+ 
++            case ExpressionCase(operand, branches, default):
++                parts = [operand, *(p for branch in branches for p in branch), default]
++                for part in parts:
++                    if part is not None:
++                        part.collect(visitor, exprs)
++
+             case All() | ExpressionColumn() | ExpressionLiteral():
+                 pass
+ 
+@@ -437,11 +448,23 @@ class ExpressionOperator(Expression):
+         return debug_tuple("Operator", [self.operator], pretty)
+ 
+ 
++@dataclass(frozen=True, repr=False)
++class ExpressionCase(Expression):
++    """A CASE expression, in the searched form (operand is None) or the simple
++    form. Branches are (condition or value, result) pairs, and default is the
++    ELSE result if any."""
++
++    operand: Expression | None
++    branches: tuple[tuple[Expression, Expression], ...]
++    default: Expression | None
++
++
+ Expression.All = All
+ Expression.Column = ExpressionColumn
+ Expression.Literal = ExpressionLiteral
+ Expression.Function = Function
+ Expression.Operator = ExpressionOperator
++Expression.Case = ExpressionCase
+ 
+ 
+ class Literal(ABC):
+diff --git a/toydb/sql/parser/lexer.py b/toydb/sql/parser/lexer.py
+index 475ccff..8ff3cf9 100644
+--- a/toydb/sql/parser/lexer.py
++++ b/toydb/sql/parser/lexer.py
+@@ -285,6 +285,7 @@ class Keyword(enum.Enum):
+     Bool = "bool"
+     Boolean = "boolean"
+     By = "by"
++    Case = "case"
+     Commit = "commit"
+     Create = "create"
+     Cross = "cross"
+@@ -293,6 +294,8 @@ class Keyword(enum.Enum):
+     Desc = "desc"
+     Double = "double"
+     Drop = "drop"
++    Else = "else"
++    End = "end"
+     Exists = "exists"
+     Explain = "explain"
+     False_ = "false"
+@@ -335,6 +338,7 @@ class Keyword(enum.Enum):
+     System = "system"
+     Table = "table"
+     Text = "text"
++    Then = "then"
+     Time = "time"
+     Transaction = "transaction"
+     True_ = "true"
+@@ -342,6 +346,7 @@ class Keyword(enum.Enum):
+     Update = "update"
+     Values = "values"
+     Varchar = "varchar"
++    When = "when"
+     Where = "where"
+     Write = "write"
+ 
+diff --git a/toydb/sql/parser/parser.py b/toydb/sql/parser/parser.py
+index 580d3fd..9e98964 100644
+--- a/toydb/sql/parser/parser.py
++++ b/toydb/sql/parser/parser.py
+@@ -691,6 +691,10 @@ class Parser:
+             case Token.Keyword(Keyword.Null):
+                 return literal(ast.Literal.Null())
+ 
++            # CASE expression.
++            case Token.Keyword(Keyword.Case):
++                return self.parse_case()
++
+             # Function call.
+             case Token.Ident(name) if self.next_is(Token.OpenParen()):
+                 args: list[ast.Expression] = []
+@@ -715,6 +719,25 @@ class Parser:
+             case token:
+                 raise errinput(f"expected expression atom, found {token}")
+ 
++    def parse_case(self) -> ast.Expression:
++        """Parses a CASE expression, after the CASE keyword. Both the searched
++        form (CASE WHEN ...) and the simple form (CASE operand WHEN ...) are
++        supported, with an optional ELSE and a mandatory END."""
++        operand: ast.Expression | None = None
++        if not self.next_is(Keyword.When):
++            operand = self.parse_expression()
++            self.expect(Keyword.When)
++        branches: list[tuple[ast.Expression, ast.Expression]] = []
++        while True:
++            condition = self.parse_expression()
++            self.expect(Keyword.Then)
++            branches.append((condition, self.parse_expression()))
++            if not self.next_is(Keyword.When):
++                break
++        default = self.parse_expression() if self.next_is(Keyword.Else) else None
++        self.expect(Keyword.End)
++        return ast.Expression.Case(operand, tuple(branches), default)
++
+     def parse_prefix_operator_at(self, min_precedence: "Precedence") -> "PrefixOperator | None":
+         """Parses a prefix operator, if there is one and its precedence is at
+         least min_precedence."""
+diff --git a/toydb/sql/planner/planner.py b/toydb/sql/planner/planner.py
+index 7af6f97..36dff13 100644
+--- a/toydb/sql/planner/planner.py
++++ b/toydb/sql/planner/planner.py
+@@ -514,6 +514,14 @@ class Planner:
+                         panic(f"unknown literal {literal!r}")
+             case ast.Expression.Column(table, name):
+                 return Expression.Column(scope.lookup_column(table, name))
++            case ast.Expression.Case(operand, branches, default):
++                # All parts are built, even those that may never be evaluated,
++                # so that errors in them are reported.
++                return Expression.Case(
++                    None if operand is None else build(operand),
++                    tuple((build(condition), build(result)) for condition, result in branches),
++                    None if default is None else build(default),
++                )
+             case ast.Expression.Function(name, args):
+                 match (name, len(args)):
+                     # NB: aggregate functions are processed above.
+diff --git a/toydb/sql/types/expression.py b/toydb/sql/types/expression.py
+index 80e4405..b18ced3 100644
+--- a/toydb/sql/types/expression.py
++++ b/toydb/sql/types/expression.py
+@@ -48,6 +48,7 @@ class Expression(ABC):
+     SquareRoot: ClassVar[type["SquareRoot"]]
+     Subtract: ClassVar[type["Subtract"]]
+     Like: ClassVar[type["Like"]]
++    Case: ClassVar[type["Case"]]
+ 
+     def __str__(self) -> str:
+         """NB: this can't look up column labels, and will print numeric column
+@@ -189,23 +190,29 @@ class Expression(ABC):
+             # Does not dispatch to Value.cmp() because comparison and sorting
+             # is different for Nulls and NaNs in SQL and code.
+             case Equal(lhs, rhs):
+-                match (lhs.evaluate(row), rhs.evaluate(row)):
+-                    case (Boolean(lhs), Boolean(rhs)):
+-                        return Boolean(lhs == rhs)
+-                    case (Integer(lhs), Integer(rhs)):
+-                        return Boolean(lhs == rhs)
+-                    case (Integer(lhs), Float(rhs)):
+-                        return Boolean(float(lhs) == rhs)
+-                    case (Float(lhs), Integer(rhs)):
+-                        return Boolean(lhs == float(rhs))
+-                    case (Float(lhs), Float(rhs)):
+-                        return Boolean(lhs == rhs)
+-                    case (String(lhs), String(rhs)):
+-                        return Boolean(lhs == rhs)
+-                    case (Null(), _) | (_, Null()):
+-                        return Null()
+-                    case (lhs, rhs):
+-                        raise errinput(f"can't compare {lhs} and {rhs}")
++                return _equal(lhs.evaluate(row), rhs.evaluate(row))
++
++            # CASE expressions are evaluated lazily: only the operand, the
++            # conditions or values up to the chosen branch, and the chosen
++            # result are evaluated.
++            case Case(operand, branches, default):
++                if operand is not None:
++                    value = operand.evaluate(row)
++                    for compared, result in branches:
++                        if _equal(value, compared.evaluate(row)) == Boolean(True):
++                            return result.evaluate(row)
++                else:
++                    for condition, result in branches:
++                        match condition.evaluate(row):
++                            case Boolean(True):
++                                return result.evaluate(row)
++                            case Boolean(False) | Null():
++                                continue
++                            case v:
++                                raise errinput(f"CASE condition returned {v}, expected boolean")
++                if default is not None:
++                    return default.evaluate(row)
++                return Null()
+ 
+             case GreaterThan(lhs, rhs):
+                 match (lhs.evaluate(row), rhs.evaluate(row)):
+@@ -367,6 +374,10 @@ class Expression(ABC):
+             ):
+                 return expr.walk(visitor)
+ 
++            case Case(operand, branches, default):
++                parts = [operand, *(p for branch in branches for p in branch), default]
++                return all(part.walk(visitor) for part in parts if part is not None)
++
+             case Constant() | Column():
+                 return True
+ 
+@@ -383,16 +394,29 @@ class Expression(ABC):
+         self,
+         before: Callable[["Expression"], "Expression"],
+         after: Callable[["Expression"], "Expression"],
++        descend_case: bool = False,
+     ) -> "Expression":
+         """Transforms the expression by recursively applying the given
+         closures depth-first to each node before/after descending. The
+-        closures may raise errors."""
++        closures may raise errors.
++
++        CASE expressions are opaque to the transformation (their parts are
++        neither folded nor simplified), unless descend_case is true, which is
++        used to remap column references."""
+ 
+         def xform(expr: Expression) -> Expression:
+-            return expr.transform(before, after)
++            return expr.transform(before, after, descend_case)
+ 
+         expr = before(self)
+         match expr:
++            case Case(operand, branches, default) if descend_case:
++                expr = Case(
++                    None if operand is None else xform(operand),
++                    tuple((xform(c), xform(r)) for c, r in branches),
++                    None if default is None else xform(default),
++                )
++            case Case():
++                pass
+             case Add(lhs, rhs):
+                 expr = Add(xform(lhs), xform(rhs))
+             case And(lhs, rhs):
+@@ -556,7 +580,7 @@ class Expression(ABC):
+                 case _:
+                     return expr
+ 
+-        return self.transform(xform, lambda e: e)
++        return self.transform(xform, lambda e: e, descend_case=True)
+ 
+     def shift_column(self, diff: int) -> "Expression":
+         """Shifts column references by the given amount (can be negative)."""
+@@ -568,7 +592,7 @@ class Expression(ABC):
+                 case _:
+                     return expr
+ 
+-        return self.transform(xform, lambda e: e)
++        return self.transform(xform, lambda e: e, descend_case=True)
+ 
+     @staticmethod
+     def from_value(value: Value) -> "Expression":
+@@ -730,6 +754,42 @@ class Like(Expression):
+     rhs: Expression
+ 
+ 
++@dataclass(frozen=True, repr=False)
++class Case(Expression):
++    """CASE expression. In the searched form the operand is None and the
++    branches are (condition, result) pairs, where a condition must evaluate to
++    a boolean or NULL. In the simple form the operand is compared with each
++    branch value using equality. The default is the ELSE result, or None."""
++
++    operand: Expression | None
++    branches: tuple[tuple[Expression, Expression], ...]
++    default: Expression | None
++
++
++def _equal(lhs: Value, rhs: Value) -> Value:
++    """Compares two values for equality, as the = operator does. Integers and
++    floats are interchangeable. NULLs yield NULL."""
++    Null, Boolean, Integer = Value.Null, Value.Boolean, Value.Integer
++    Float, String = Value.Float, Value.String
++    match (lhs, rhs):
++        case (Boolean(lhs), Boolean(rhs)):
++            return Boolean(lhs == rhs)
++        case (Integer(lhs), Integer(rhs)):
++            return Boolean(lhs == rhs)
++        case (Integer(lhs), Float(rhs)):
++            return Boolean(float(lhs) == rhs)
++        case (Float(lhs), Integer(rhs)):
++            return Boolean(lhs == float(rhs))
++        case (Float(lhs), Float(rhs)):
++            return Boolean(lhs == rhs)
++        case (String(lhs), String(rhs)):
++            return Boolean(lhs == rhs)
++        case (Null(), _) | (_, Null()):
++            return Null()
++        case (lhs, rhs):
++            raise errinput(f"can't compare {lhs} and {rhs}")
++
++
+ # The variants in Rust declaration order, which determines their encoding.
+ _VARIANTS: tuple[type[Expression], ...] = (
+     Constant,
+@@ -756,6 +816,7 @@ _VARIANTS: tuple[type[Expression], ...] = (
+ 
+ for _variant in _VARIANTS:
+     setattr(Expression, _variant.__name__, _variant)
++Expression.Case = Case
+ 
+ 
+ class ColumnLabels(Protocol):
+@@ -839,6 +900,21 @@ class ExpressionDisplay:
+             case Like(lhs, rhs):
+                 output = f"{group(lhs)} LIKE {group(rhs)}"
+ 
++            case Case(operand, branches, default):
++                # Each part is displayed on its own, without grouping.
++                parts = ["CASE"]
++                if operand is not None:
++                    parts.append(str(ExpressionDisplay(operand, self.node, 0)))
++                for condition, result in branches:
++                    parts.append(
++                        f"WHEN {ExpressionDisplay(condition, self.node, 0)} "
++                        f"THEN {ExpressionDisplay(result, self.node, 0)}"
++                    )
++                if default is not None:
++                    parts.append(f"ELSE {ExpressionDisplay(default, self.node, 0)}")
++                parts.append("END")
++                output = " ".join(parts)
++
+             case expr:
+                 panic(f"unknown expression {expr!r}")
+ 
+@@ -850,7 +926,7 @@ class ExpressionDisplay:
+     def precedence(expr: Expression) -> int:
+         """Precedence levels for () grouping. Matches the parser."""
+         match expr:
+-            case Column() | Constant() | SquareRoot():
++            case Column() | Constant() | SquareRoot() | Case():
+                 return 11
+             case Identity() | Negate():
+                 return 10

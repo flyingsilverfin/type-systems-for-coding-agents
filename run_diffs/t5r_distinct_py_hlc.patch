@@ -1,0 +1,675 @@
+diff --git a/tests/e2e/scripts/ext5/sys_cluster b/tests/e2e/scripts/ext5/sys_cluster
+index edf0707..4cd9236 100644
+--- a/tests/e2e/scripts/ext5/sys_cluster
++++ b/tests/e2e/scripts/ext5/sys_cluster
+@@ -36,6 +36,6 @@ c1: 'u'
+ c2: 't'
+ c3: 't', 'id'
+ c3: 'u', 'k'
+-c2: 106, 'ANALYZE', 'WRITE'
++c2: 107, 'ANALYZE', 'WRITE'
+ c3: 'aggregate', 5
+ c3: 'scalar', 1
+diff --git a/tests/sql/parser/test_lexer.py b/tests/sql/parser/test_lexer.py
+index dc56470..cb9988b 100644
+--- a/tests/sql/parser/test_lexer.py
++++ b/tests/sql/parser/test_lexer.py
+@@ -275,7 +275,7 @@ class TestLexer(unittest.TestCase):
+     def test_keywords(self) -> None:
+         """All keywords are lexed case-insensitively, display as uppercase,
+         and can't be used as identifiers unless quoted."""
+-        self.assertEqual(len(Keyword), 106)
++        self.assertEqual(len(Keyword), 107)
+         for keyword in Keyword:
+             with self.subTest(keyword=keyword):
+                 self.assertEqual(Keyword.try_from(keyword.value), keyword)
+diff --git a/tests/sql/testscripts/ext5/sys_language b/tests/sql/testscripts/ext5/sys_language
+index a9801e5..6b98988 100644
+--- a/tests/sql/testscripts/ext5/sys_language
++++ b/tests/sql/testscripts/ext5/sys_language
+@@ -41,6 +41,7 @@ toydb_keywords.word, toydb_keywords.category
+ 'DELETE', 'statement'
+ 'DESC', 'reserved'
+ 'DESCRIBE', 'statement'
++'DISTINCT', 'reserved'
+ 'DOUBLE', 'type'
+ 'DROP', 'statement'
+ 'ESTIMATE', 'statement'
+@@ -132,7 +133,7 @@ toydb_keywords.word, toydb_keywords.category
+ ---
+ 'literal', 5
+ 'operator', 5
+-'reserved', 61
++'reserved', 62
+ 'statement', 26
+ 'type', 9
+ 'AND'
+diff --git a/tests/sql/testscripts/ext5/sys_queries b/tests/sql/testscripts/ext5/sys_queries
+index d0bac81..8688635 100644
+--- a/tests/sql/testscripts/ext5/sys_queries
++++ b/tests/sql/testscripts/ext5/sys_queries
+@@ -34,7 +34,7 @@ Projection: wide.n
+ > SELECT count(*) FROM toydb_keywords
+ ---
+ 'none'
+-106
++107
+ 
+ # Statements other than queries fail as for a name that is not a table.
+ !> INSERT INTO toydb_tables VALUES ('x', 'admin', 'id', 1, 0, 0)
+diff --git a/toydb/sql/execution/aggregator.py b/toydb/sql/execution/aggregator.py
+index 75c0bdb..073bee8 100644
+--- a/toydb/sql/execution/aggregator.py
++++ b/toydb/sql/execution/aggregator.py
+@@ -4,7 +4,7 @@ Mirrors `src/sql/execution/aggregator.rs`.
+ """
+ 
+ from abc import ABC
+-from dataclasses import dataclass
++from dataclasses import dataclass, replace
+ from typing import ClassVar
+ 
+ from toydb.error import panic
+@@ -28,6 +28,26 @@ class Bucket:
+         return len(self.values) < len(other.values)
+ 
+ 
++def dedup_key(value: Value) -> tuple:
++    """Returns a hashable key that is equal for exactly the values that are
++    duplicates of each other, i.e. the values that GROUP BY puts into the same
++    group: NULLs are equal to each other, NaNs are equal to each other, and
++    numbers are equal if they are numerically equal."""
++    match value:
++        case Value.Null():
++            return ("null",)
++        case Value.Boolean(b):
++            return ("boolean", b)
++        case Value.Integer(i):
++            return ("number", i)
++        case Value.Float(f):
++            return ("nan",) if f != f else ("number", f)
++        case Value.String(s):
++            return ("string", s)
++        case _:
++            panic(f"unknown value {value!r}")
++
++
+ class Aggregator:
+     """Computes bucketed aggregates for input rows. For example, this query
+     would compute COUNT and SUM aggregates bucketed by category and brand:
+@@ -93,7 +113,10 @@ class Accumulator(ABC):
+ 
+     @staticmethod
+     def new(aggregate: Aggregate) -> "Accumulator":
+-        """Creates a new accumulator from an aggregate kind."""
++        """Creates a new accumulator from an aggregate kind. DISTINCT
++        aggregates accumulate each distinct value once."""
++        if aggregate.distinct:
++            return DistinctAccumulator(Accumulator.new(replace(aggregate, distinct=False)))
+         match aggregate:
+             case Aggregate.Average():
+                 return Average(count=0, sum=Value.Integer(0))
+@@ -154,6 +177,27 @@ class Accumulator(ABC):
+                 panic(f"unknown accumulator {self!r}")
+ 
+ 
++class DistinctAccumulator(Accumulator):
++    """Accumulates the distinct non-NULL values of an aggregate's argument,
++    passing each one only once to the inner accumulator."""
++
++    def __init__(self, inner: Accumulator) -> None:
++        self.inner = inner
++        self.seen: set[tuple] = set()
++
++    def add(self, value: Value) -> "Accumulator":
++        if value == Value.Null():
++            return self
++        key = dedup_key(value)
++        if key not in self.seen:
++            self.seen.add(key)
++            self.inner = self.inner.add(value)
++        return self
++
++    def value(self) -> Value:
++        return self.inner.value()
++
++
+ @dataclass(frozen=True)
+ class Average(Accumulator):
+     count: int
+diff --git a/toydb/sql/execution/executor.py b/toydb/sql/execution/executor.py
+index 95b6f91..67e4f6a 100644
+--- a/toydb/sql/execution/executor.py
++++ b/toydb/sql/execution/executor.py
+@@ -9,9 +9,9 @@ from functools import cmp_to_key
+ from typing import TYPE_CHECKING, ClassVar
+ 
+ from toydb.error import errinput, panic
+-from toydb.iter import Empty, FilterMap, IntoIter, Map, Skip, Take
++from toydb.iter import CloneIterator, Empty, FilterMap, IntoIter, Map, Skip, Take
+ from toydb.sql.engine import Transaction
+-from toydb.sql.execution.aggregator import Aggregator
++from toydb.sql.execution.aggregator import Aggregator, dedup_key
+ from toydb.sql.execution import checks, policies, system
+ from toydb.sql.execution.checks import create_checks
+ from toydb.sql.execution.join import HashJoiner, NestedLoopJoiner
+@@ -167,6 +167,10 @@ class Executor:
+             case Node.KeyLookup(table, keys):
+                 return self.read(table, IntoIter(self.txn.get(table.name, keys)))
+ 
++            # DISTINCT
++            case Node.Distinct(source_node, columns):
++                return Distinct(self.execute_node(source_node), columns)
++
+             # LIMIT
+             case Node.Limit(source_node, limit):
+                 return Take(self.execute_node(source_node), limit)
+@@ -421,6 +425,27 @@ class Update(ExecutionResult):
+     count: int
+ 
+ 
++class Distinct(CloneIterator[Row]):
++    """Emits each row whose first `columns` values are not duplicates of an
++    earlier row's, keeping the first of each set of duplicates."""
++
++    def __init__(self, source: "Clonable[Row]", columns: int, seen: set[tuple] | None = None) -> None:
++        self.source = source
++        self.columns = columns
++        self.seen: set[tuple] = seen if seen is not None else set()
++
++    def __next__(self) -> Row:
++        while True:
++            row = next(self.source)
++            key = tuple(dedup_key(value) for value in row[: self.columns])
++            if key not in self.seen:
++                self.seen.add(key)
++                return row
++
++    def clone(self) -> "Distinct":
++        return Distinct(self.source.clone(), self.columns, set(self.seen))
++
++
+ @dataclass
+ class Select(ExecutionResult):
+     columns: list[Label]
+diff --git a/toydb/sql/execution/json.py b/toydb/sql/execution/json.py
+index d55eb17..f7972ec 100644
+--- a/toydb/sql/execution/json.py
++++ b/toydb/sql/execution/json.py
+@@ -186,6 +186,8 @@ def node_to_json(node: Node) -> JSON:
+                 "alias": alias,
+                 "keys": [to_json(key) for key in keys],
+             }
++        case Node.Distinct(source, columns):
++            return {"node": "distinct", "columns": columns, "source": node_to_json(source)}
+         case Node.Limit(source, limit):
+             return {"node": "limit", "limit": limit, "source": node_to_json(source)}
+         case Node.NestedLoopJoin(left, right, predicate, outer):
+diff --git a/toydb/sql/parser/ast.py b/toydb/sql/parser/ast.py
+index 8b59a31..150d64d 100644
+--- a/toydb/sql/parser/ast.py
++++ b/toydb/sql/parser/ast.py
+@@ -300,6 +300,8 @@ class Select(Statement):
+     """OFFSET: row offset to start from."""
+     limit: "Expression | None"
+     """LIMIT: maximum number of rows to return."""
++    distinct: bool = False
++    """DISTINCT: whether to remove duplicate rows from the result."""
+ 
+     def fmt_debug(self, pretty: bool = False) -> str:
+         select = [(expr, Raw(debug_option(alias, pretty))) for expr, alias in self.select]
+@@ -896,8 +898,8 @@ class Expression(ABC):
+                     case _:
+                         raise AssertionError(f"unknown operator {op!r}")
+ 
+-            case Function(name, args):
+-                expr = Function(name, tuple(xform(arg) for arg in args))
++            case Function(name, args, distinct):
++                expr = Function(name, tuple(xform(arg) for arg in args), distinct)
+ 
+             case All() | ExpressionColumn() | ExpressionLiteral() | Parameter():
+                 expr = self
+@@ -1016,6 +1018,8 @@ class Function(Expression):
+ 
+     name: str
+     args: tuple[Expression, ...]
++    distinct: bool = False
++    """DISTINCT: whether the aggregate is applied to distinct values only."""
+ 
+     def fmt_debug(self, pretty: bool = False) -> str:
+         return debug_tuple("Function", [self.name, list(self.args)], pretty)
+diff --git a/toydb/sql/parser/format.py b/toydb/sql/parser/format.py
+index f1deb74..0abc4ec 100644
+--- a/toydb/sql/parser/format.py
++++ b/toydb/sql/parser/format.py
+@@ -331,8 +331,9 @@ def format_expr(expr: ast.Expression) -> str:
+             return format_literal(literal)
+         case ast.Expression.Parameter(number):
+             return f"${number}"
+-        case ast.Expression.Function(name, args):
+-            return f"{format_name(name)}({format_exprs(list(args))})"
++        case ast.Expression.Function(name, args, distinct):
++            distinct_prefix = "DISTINCT " if distinct else ""
++            return f"{format_name(name)}({distinct_prefix}{format_exprs(list(args))})"
+         case ast.Expression.Operator(op):
+             pass
+         case _:
+diff --git a/toydb/sql/parser/lexer.py b/toydb/sql/parser/lexer.py
+index d5f151a..df198c7 100644
+--- a/toydb/sql/parser/lexer.py
++++ b/toydb/sql/parser/lexer.py
+@@ -316,6 +316,7 @@ class Keyword(enum.Enum):
+     Delete = "delete"
+     Desc = "desc"
+     Describe = "describe"
++    Distinct = "distinct"
+     Double = "double"
+     Drop = "drop"
+     Estimate = "estimate"
+diff --git a/toydb/sql/parser/parser.py b/toydb/sql/parser/parser.py
+index f49a526..ab841cb 100644
+--- a/toydb/sql/parser/parser.py
++++ b/toydb/sql/parser/parser.py
+@@ -739,6 +739,8 @@ class Parser:
+     def parse_select(self) -> ast.Select:
+         """Parses a SELECT statement."""
+         # NB: the clauses are parsed in this order, i.e. LIMIT before OFFSET.
++        self.expect(Keyword.Select)
++        distinct = self.next_is(Keyword.Distinct)
+         select = self.parse_select_clause()
+         from_ = self.parse_from_clause()
+         where = self.parse_where_clause()
+@@ -756,11 +758,11 @@ class Parser:
+             order_by=order_by,
+             offset=offset,
+             limit=limit,
++            distinct=distinct,
+         )
+ 
+     def parse_select_clause(self) -> list[tuple[ast.Expression, str | None]]:
+-        """Parses a SELECT clause."""
+-        self.expect(Keyword.Select)
++        """Parses the select list of a SELECT clause, after SELECT and DISTINCT."""
+         select: list[tuple[ast.Expression, str | None]] = []
+         while True:
+             expr = self.parse_expression()
+@@ -1056,12 +1058,16 @@ class Parser:
+ 
+             # Function call.
+             case Token.Ident(name) if self.next_is(Token.OpenParen()):
++                distinct = self.next_is(Keyword.Distinct)
+                 args: list[ast.Expression] = []
++                if distinct:
++                    # DISTINCT must be followed by an argument expression.
++                    args.append(self.parse_expression())
+                 while not self.next_is(Token.CloseParen()):
+                     if args:
+                         self.expect(Token.Comma())
+                     args.append(self.parse_expression())
+-                return ast.Expression.Function(name, tuple(args))
++                return ast.Expression.Function(name, tuple(args), distinct)
+ 
+             # Parameter of a prepared statement.
+             case Token.Parameter(n):
+diff --git a/toydb/sql/planner/describe.py b/toydb/sql/planner/describe.py
+index d1763dd..635e575 100644
+--- a/toydb/sql/planner/describe.py
++++ b/toydb/sql/planner/describe.py
+@@ -145,7 +145,8 @@ def describe_column(node: Node, index: int) -> tuple[DataType | None, bool]:
+ 
+         # Views and simple nodes pass through the source columns.
+         case (
+-            Node.Filter(source=source)
++            Node.Distinct(source=source)
++            | Node.Filter(source=source)
+             | Node.Limit(source=source)
+             | Node.Offset(source=source)
+             | Node.Order(source=source)
+diff --git a/toydb/sql/planner/estimate.py b/toydb/sql/planner/estimate.py
+index 0698745..ff065e9 100644
+--- a/toydb/sql/planner/estimate.py
++++ b/toydb/sql/planner/estimate.py
+@@ -106,7 +106,8 @@ class Estimator:
+ 
+             # These nodes emit a row for every source row.
+             case (
+-                Node.Order(source=source)
++                Node.Distinct(source=source)
++                | Node.Order(source=source)
+                 | Node.Projection(source=source)
+                 | Node.Remap(source=source)
+                 | Node.View(source=source)
+@@ -322,7 +323,8 @@ class Estimator:
+ 
+             # Views and simple nodes pass through the source columns.
+             case (
+-                Node.Filter(source=source)
++                Node.Distinct(source=source)
++                | Node.Filter(source=source)
+                 | Node.Limit(source=source)
+                 | Node.Offset(source=source)
+                 | Node.Order(source=source)
+diff --git a/toydb/sql/planner/plan.py b/toydb/sql/planner/plan.py
+index ebd816b..cd64ce0 100644
+--- a/toydb/sql/planner/plan.py
++++ b/toydb/sql/planner/plan.py
+@@ -269,6 +269,7 @@ class Node(ABC):
+     IndexLookup: ClassVar[type["IndexLookup"]]
+     KeyLookup: ClassVar[type["KeyLookup"]]
+     Limit: ClassVar[type["Limit"]]
++    Distinct: ClassVar[type["Distinct"]]
+     NestedLoopJoin: ClassVar[type["NestedLoopJoin"]]
+     Nothing: ClassVar[type["Nothing"]]
+     Offset: ClassVar[type["Offset"]]
+@@ -316,7 +317,7 @@ class Node(ABC):
+                 return len(column_names)
+ 
+             # Simple nodes just pass through the source columns.
+-            case Filter(source=source) | Limit(source=source) | Offset(source=source) | Order(
++            case Distinct(source=source) | Filter(source=source) | Limit(source=source) | Offset(source=source) | Order(
+                 source=source
+             ):
+                 return source.columns()
+@@ -381,7 +382,7 @@ class Node(ABC):
+                 return right.column_label(index - left.columns())
+ 
+             # Simple nodes just dispatch to the source.
+-            case Filter(source=source) | Limit(source=source) | Offset(source=source) | Order(
++            case Distinct(source=source) | Filter(source=source) | Limit(source=source) | Offset(source=source) | Order(
+                 source=source
+             ):
+                 return source.column_label(index)
+@@ -410,6 +411,7 @@ class Node(ABC):
+         match node:
+             case (
+                 NodeAggregate(source=source)
++                | Distinct(source=source)
+                 | Filter(source=source)
+                 | Limit(source=source)
+                 | Offset(source=source)
+@@ -460,7 +462,8 @@ class Node(ABC):
+                 return Values([[expr.transform(before, after) for expr in row] for row in rows])
+ 
+             case (
+-                NodeAggregate()
++                Distinct()
++                | NodeAggregate()
+                 | HashJoin()
+                 | IndexLookup()
+                 | KeyLookup()
+@@ -553,6 +556,10 @@ class Node(ABC):
+                 else:
+                     f += f" ({len(keys)} keys)"
+ 
++            case Distinct(source):
++                f += "Distinct"
++                f += source.format(prefix, False, True)
++
+             case Limit(source, limit):
+                 f += f"Limit: {limit}"
+                 f += source.format(prefix, False, True)
+@@ -897,6 +904,18 @@ class Limit(Node):
+     limit: int
+ 
+ 
++@dataclass(frozen=True)
++class Distinct(Node):
++    """Removes duplicate rows from the source, keeping the first of each set
++    of duplicates. Only the first `columns` columns are compared; any later
++    columns are hidden columns that are carried along unchanged."""
++
++    source: Node
++    columns_: int
++    """The number of leading columns that are compared. Named `columns_`,
++    since `columns` would shadow `Node.columns()`."""
++
++
+ @dataclass(frozen=True)
+ class NestedLoopJoin(Node):
+     """Joins the left and right sources on the given predicate by buffering
+@@ -1001,6 +1020,7 @@ Node.HashJoin = HashJoin
+ Node.IndexLookup = IndexLookup
+ Node.KeyLookup = KeyLookup
+ Node.Limit = Limit
++Node.Distinct = Distinct
+ Node.NestedLoopJoin = NestedLoopJoin
+ Node.Nothing = Nothing
+ Node.Offset = Offset
+@@ -1026,6 +1046,11 @@ Node.SystemTable = SystemTable
+ Node.MaterializedView = MaterializedView
+ 
+ 
++def _distinct_prefix(distinct: bool) -> str:
++    """Returns the DISTINCT prefix of an aggregate argument in plans."""
++    return "distinct " if distinct else ""
++
++
+ class Aggregate(ABC):
+     """An aggregate function."""
+ 
+@@ -1037,16 +1062,16 @@ class Aggregate(ABC):
+ 
+     def format(self, node: Node) -> str:
+         match self:
+-            case Average(expr):
+-                return f"avg({expr.display(node)})"
+-            case Count(expr):
+-                return f"count({expr.display(node)})"
+-            case Max(expr):
+-                return f"max({expr.display(node)})"
+-            case Min(expr):
+-                return f"min({expr.display(node)})"
+-            case Sum(expr):
+-                return f"sum({expr.display(node)})"
++            case Average(expr, distinct):
++                return f"avg({_distinct_prefix(distinct)}{expr.display(node)})"
++            case Count(expr, distinct):
++                return f"count({_distinct_prefix(distinct)}{expr.display(node)})"
++            case Max(expr, distinct):
++                return f"max({_distinct_prefix(distinct)}{expr.display(node)})"
++            case Min(expr, distinct):
++                return f"min({_distinct_prefix(distinct)}{expr.display(node)})"
++            case Sum(expr, distinct):
++                return f"sum({_distinct_prefix(distinct)}{expr.display(node)})"
+             case _:
+                 panic(f"unknown aggregate {self!r}")
+ 
+@@ -1075,26 +1100,36 @@ class Aggregate(ABC):
+ @dataclass(frozen=True)
+ class Average(Aggregate):
+     expression: Expression
++    distinct: bool = False
++    """Whether the aggregate is computed over distinct values only."""
+ 
+ 
+ @dataclass(frozen=True)
+ class Count(Aggregate):
+     expression: Expression
++    distinct: bool = False
++    """Whether the aggregate is computed over distinct values only."""
+ 
+ 
+ @dataclass(frozen=True)
+ class Max(Aggregate):
+     expression: Expression
++    distinct: bool = False
++    """Whether the aggregate is computed over distinct values only."""
+ 
+ 
+ @dataclass(frozen=True)
+ class Min(Aggregate):
+     expression: Expression
++    distinct: bool = False
++    """Whether the aggregate is computed over distinct values only."""
+ 
+ 
+ @dataclass(frozen=True)
+ class Sum(Aggregate):
+     expression: Expression
++    distinct: bool = False
++    """Whether the aggregate is computed over distinct values only."""
+ 
+ 
+ _AGGREGATES: tuple[type[Average | Count | Max | Min | Sum], ...] = (Average, Count, Max, Min, Sum)
+diff --git a/toydb/sql/planner/planner.py b/toydb/sql/planner/planner.py
+index 5f106fb..73d12da 100644
+--- a/toydb/sql/planner/planner.py
++++ b/toydb/sql/planner/planner.py
+@@ -53,10 +53,10 @@ class Planner:
+             case ast.Statement.Update(table, set, where):
+                 return self.build_update(table, set, where)
+             case ast.Statement.Select(
+-                select, from_, where, group_by, having, order_by, offset, limit
++                select, from_, where, group_by, having, order_by, offset, limit, distinct
+             ):
+                 return self.build_select(
+-                    select, from_, where, group_by, having, order_by, offset, limit
++                    select, from_, where, group_by, having, order_by, offset, limit, distinct
+                 )
+ 
+             # Transaction, explain, and the statements that aren't planned
+@@ -255,6 +255,7 @@ class Planner:
+         order_by: list[tuple[ast.Expression, ast.Direction]],
+         offset: ast.Expression | None,
+         limit: ast.Expression | None,
++        distinct: bool = False,
+     ) -> Plan:
+         """Builds a SELECT plan."""
+         scope = Scope()
+@@ -298,8 +299,15 @@ class Planner:
+         if group_by or aggregates:
+             node, scope = self.build_aggregate(node, group_by, aggregates, scope)
+ 
++        # Result column references, used to validate ORDER BY in SELECT
++        # DISTINCT queries. Recorded before hidden columns are added.
++        projected = select != [(ast.Expression.All(), None)]
++        result_scope = scope.project(select) if projected else scope
++        result_quals = set(result_scope.qualified)
++        result_unquals = set(result_scope.unqualified)
++
+         # Build SELECT clause. We can omit this for a trivial SELECT *.
+-        if select != [(ast.Expression.All(), None)]:
++        if projected:
+             # Prepare the post-projection scope.
+             child_scope = scope.project(select)
+ 
+@@ -325,12 +333,26 @@ class Planner:
+             predicate = self.build_expression(having, scope)
+             node = Node.Filter(source=node, predicate=predicate)
+ 
++        # Remove duplicate rows. Only the select list columns are compared,
++        # any hidden columns from HAVING are carried along.
++        if distinct:
++            columns = len(select) if projected else node.columns()
++            node = Node.Distinct(source=node, columns_=columns)
++
+         # Build ORDER BY clause.
+         if order_by:
+             key = [
+                 (self.build_expression(expr, scope), Direction.from_ast(dir))
+                 for expr, dir in order_by
+             ]
++            if distinct:
++                for expr, _ in order_by:
++                    if not Planner.is_distinct_order_allowed(
++                        expr, select, result_quals, result_unquals
++                    ):
++                        raise errinput(
++                            "for SELECT DISTINCT, ORDER BY expressions must appear in select list"
++                        )
+             node = Node.Order(source=node, key=key)
+ 
+         # Build OFFSET clause.
+@@ -509,39 +531,73 @@ class Planner:
+         """Builds an aggregate function from an AST expression."""
+         if not isinstance(expr, ast.Expression.Function):
+             panic("aggregate expression must be function")
+-        name, args = expr.name, expr.args
++        name, args, distinct = expr.name, expr.args, expr.distinct
+         if len(args) != 1:
+             raise errinput(f"{name} takes 1 argument")
+         if args[0].contains(Planner.is_aggregate_function):
+             raise errinput("aggregate functions can't be nested")
+         # Special-case COUNT(*) since expressions don't support tuples.
+         match (name, args[0]):
+-            case ("count", ast.Expression.All()):
++            case ("count", ast.Expression.All()) if not distinct:
+                 argument = Expression.Constant(Value.Boolean(True))
+             case (_, arg):
+                 argument = Planner.build_expression(arg, scope)
+         match name:
+             case "avg":
+-                return Aggregate.Average(argument)
++                return Aggregate.Average(argument, distinct)
+             case "count":
+-                return Aggregate.Count(argument)
++                return Aggregate.Count(argument, distinct)
+             case "min":
+-                return Aggregate.Min(argument)
++                return Aggregate.Min(argument, distinct)
+             case "max":
+-                return Aggregate.Max(argument)
++                return Aggregate.Max(argument, distinct)
+             case "sum":
+-                return Aggregate.Sum(argument)
++                return Aggregate.Sum(argument, distinct)
+             case _:
+                 raise errinput(f"unknown aggregate function {name}")
+ 
++    @staticmethod
++    def is_aggregate_name(name: str) -> bool:
++        """Checks whether a function name is an aggregate function."""
++        return name in ("avg", "count", "max", "min", "sum")
++
+     @staticmethod
+     def is_aggregate_function(expr: ast.Expression) -> bool:
+         """Checks whether a given AST expression is an aggregate function."""
+         match expr:
+             case ast.Expression.Function(name, _):
+-                return name in ("avg", "count", "max", "min", "sum")
++                return Planner.is_aggregate_name(name)
+         return False
+ 
++    @staticmethod
++    def is_distinct_order_allowed(
++        expr: ast.Expression,
++        select: list[tuple[ast.Expression, str | None]],
++        quals: set[tuple[str, str]],
++        unquals: set[str],
++    ) -> bool:
++        """Checks whether an ORDER BY expression is allowed in a SELECT
++        DISTINCT query. Each part of the expression must either be identical
++        to a select list expression, be a result column reference, or be a
++        constant, operator or non-aggregate function of such parts."""
++        select_exprs = {e for e, _ in select}
++
++        def is_bad(e: ast.Expression) -> bool:
++            match e:
++                case ast.Expression.Column(None, name):
++                    return name not in unquals
++                case ast.Expression.Column(table, name):
++                    return (table, name) not in quals
++                case ast.Expression.Function(name, _):
++                    return Planner.is_aggregate_name(name)
++            return False
++
++        # Parts identical to a select expression are allowed, and stop the
++        # descent. Any other bad part makes the expression invalid.
++        found: list[ast.Expression] = []
++        expr.collect(lambda e: e in select_exprs or is_bad(e), found)
++        return all(e in select_exprs for e in found)
++
+     @staticmethod
+     def collect_aggregates(
+         select: list[tuple[ast.Expression, str | None]],
+@@ -650,7 +706,9 @@ class Planner:
+                         panic(f"unknown literal {literal!r}")
+             case ast.Expression.Column(table, name):
+                 return Expression.Column(scope.lookup_column(table, name))
+-            case ast.Expression.Function(name, args):
++            case ast.Expression.Function(name, args, distinct):
++                if distinct and not Planner.is_aggregate_name(name):
++                    raise errinput(f"DISTINCT specified, but {name} is not an aggregate function")
+                 match (name, len(args)):
+                     # NB: aggregate functions are processed above.
+                     case ("sqrt", 1):

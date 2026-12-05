@@ -1,0 +1,1085 @@
+diff --git a/docs/sql.md b/docs/sql.md
+index 983462d..7f41969 100644
+--- a/docs/sql.md
++++ b/docs/sql.md
+@@ -260,6 +260,20 @@ DELETE FROM movie
+ WHERE release_year < 2000 AND bluray = FALSE
+ ```
+ 
++### `ALTER TABLE`
++
++Adds, drops or renames a column of a table. One action per statement.
++
++<pre>
++ALTER TABLE <b><i>table_name</i></b> ADD [ COLUMN ] <b><i>column_definition</i></b>
++ALTER TABLE <b><i>table_name</i></b> DROP [ COLUMN ] <b><i>column_name</i></b>
++ALTER TABLE <b><i>table_name</i></b> RENAME [ COLUMN ] <b><i>column_name</i></b> TO <b><i>new_name</i></b>
++</pre>
++
++* ***`column_definition`***: as in `CREATE TABLE`, but not `PRIMARY KEY`. The new column
++  is added last, and existing rows get its default value.
++* The primary key column can't be dropped.
++
+ ### `DROP TABLE`
+ 
+ Deletes a table and all contained data. Errors if the table does not
+diff --git a/src/bin/toysql.rs b/src/bin/toysql.rs
+index b347259..7c9cba4 100644
+--- a/src/bin/toysql.rs
++++ b/src/bin/toysql.rs
+@@ -219,6 +219,7 @@ Transactions: {active_txns} active, {versions} total
+                 true => println!("Dropped table {name}"),
+                 false => println!("Table {name} does not exist"),
+             },
++            AlterTable { name } => println!("Altered table {name}"),
+             Explain(plan) => println!("{plan}"),
+             Select { columns, rows } => {
+                 if self.show_headers {
+diff --git a/src/encoding/format.rs b/src/encoding/format.rs
+index 5546c18..64df88f 100644
+--- a/src/encoding/format.rs
++++ b/src/encoding/format.rs
+@@ -255,7 +255,8 @@ impl Formatter for SQLCommand {
+             | sql::engine::Write::Update { txn, .. }
+             | sql::engine::Write::CreateTable { txn, .. }
+             | sql::engine::Write::DropTable { txn, .. }
+-            | sql::engine::Write::SetTableStatistics { txn, .. } => Some(txn),
++            | sql::engine::Write::SetTableStatistics { txn, .. }
++            | sql::engine::Write::AlterTable { txn, .. } => Some(txn),
+         };
+         let fmttxn =
+             txn.filter(|t| !t.read_only).map_or("".to_string(), |t| format!("t{} ", t.version));
+@@ -282,6 +283,17 @@ impl Formatter for SQLCommand {
+             sql::engine::Write::SetTableStatistics { table, statistics, .. } => {
+                 format!("STATISTICS {table} {statistics}")
+             }
++            sql::engine::Write::AlterTable { table, action, .. } => match action {
++                sql::types::AlterAction::AddColumn(column) => {
++                    format!("ALTER TABLE {table} ADD {}", column.name)
++                }
++                sql::types::AlterAction::DropColumn(column) => {
++                    format!("ALTER TABLE {table} DROP {column}")
++                }
++                sql::types::AlterAction::RenameColumn { from, to } => {
++                    format!("ALTER TABLE {table} RENAME {from} TO {to}")
++                }
++            },
+         };
+         format!("{fmttxn}{fmtcommand}")
+     }
+diff --git a/src/sql/engine/engine.rs b/src/sql/engine/engine.rs
+index dfc79f7..354938f 100644
+--- a/src/sql/engine/engine.rs
++++ b/src/sql/engine/engine.rs
+@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
+ use crate::errinput;
+ use crate::error::Result;
+ use crate::sql::execution::Session;
+-use crate::sql::types::{Expression, Row, Rows, Table, TableStatistics, Value};
++use crate::sql::types::{AlterAction, Expression, Row, Rows, Table, TableStatistics, Value};
+ use crate::storage::mvcc;
+ 
+ /// A SQL engine. This provides low-level CRUD (create, read, update, delete)
+@@ -59,14 +59,17 @@ pub trait Transaction: Catalog {
+ 
+ /// The catalog stores table schema information and column statistics. It must
+ /// be implemented for Transaction, and is thus fully transactional. For
+-/// simplicity, it only supports creating and dropping tables -- there are no
+-/// ALTER TABLE schema changes, nor CREATE INDEX.
++/// simplicity, it only supports creating, dropping and altering tables
++/// (adding, dropping and renaming columns) -- there is no CREATE INDEX.
+ pub trait Catalog {
+     /// Creates a new table. Errors if it already exists.
+     fn create_table(&self, table: Table) -> Result<()>;
+     /// Drops a table. Errors if it does not exist, unless if_exists is true.
+     /// Returns true if the table existed and was deleted.
+     fn drop_table(&self, table: &str, if_exists: bool) -> Result<bool>;
++    /// Alters a table's columns, rewriting its rows and index entries as
++    /// needed. Validates the action before making any change.
++    fn alter_table(&self, table: &str, action: AlterAction) -> Result<()>;
+     /// Fetches a table schema, or None if it doesn't exist.
+     fn get_table(&self, table: &str) -> Result<Option<Table>>;
+     /// Returns a list of all table schemas.
+diff --git a/src/sql/engine/local.rs b/src/sql/engine/local.rs
+index 2d8e5df..1f89160 100644
+--- a/src/sql/engine/local.rs
++++ b/src/sql/engine/local.rs
+@@ -9,7 +9,7 @@ use super::Catalog;
+ use crate::encoding::{self, Key as _, Value as _};
+ use crate::errinput;
+ use crate::error::Result;
+-use crate::sql::types::{Expression, Row, Rows, Table, TableStatistics, Value};
++use crate::sql::types::{AlterAction, Column, Expression, Row, Rows, Table, TableStatistics, Value};
+ use crate::storage::{self, mvcc};
+ 
+ /// SQL engine keys, using the Keycode order-preserving encoding. For
+@@ -160,6 +160,147 @@ impl<E: storage::Engine> Transaction<E> {
+         Ok(())
+     }
+ 
++    /// Fetches all rows of a table along with their raw storage keys.
++    fn raw_rows(&self, table: &str) -> Result<Vec<(Vec<u8>, Row)>> {
++        self.txn
++            .scan_prefix(&KeyPrefix::Row(table.into()).encode())
++            .map(|r| r.and_then(|(key, value)| Ok((key, Row::decode(&value)?))))
++            .collect()
++    }
++
++    /// Deletes all secondary index entries of a column.
++    fn delete_index(&self, table: &str, column: &str) -> Result<()> {
++        let prefix = KeyPrefix::Index(table.into(), column.into()).encode();
++        let keys: Vec<_> =
++            self.txn.scan_prefix(&prefix).map_ok(|(key, _)| key).collect::<Result<_>>()?;
++        for key in keys {
++            self.txn.delete(&key)?;
++        }
++        Ok(())
++    }
++
++    /// Updates the table's column statistics, if any, using the given closure.
++    fn update_statistics(
++        &self,
++        table: &str,
++        f: impl FnOnce(&mut TableStatistics),
++    ) -> Result<()> {
++        let key = Key::Statistics(table.into()).encode();
++        if let Some(value) = self.txn.get(&key)? {
++            let mut statistics = TableStatistics::decode(&value)?;
++            f(&mut statistics);
++            self.txn.set(&key, statistics.encode())?;
++        }
++        Ok(())
++    }
++
++    /// ALTER TABLE ADD COLUMN. All checks are done before writing anything.
++    fn add_column(&self, table: &mut Table, column: Column) -> Result<()> {
++        let (tname, cname) = (&table.name, &column.name);
++        if table.columns.iter().any(|c| &c.name == cname) {
++            return errinput!("column {cname} already exists in table {tname}");
++        }
++        let mut altered = table.clone();
++        altered.columns.push(column.clone());
++        altered.validate(self)?;
++
++        // Every existing row gets the column's default value.
++        let mut rows = self.raw_rows(&table.name)?;
++        let value = column.default.clone().unwrap_or(Value::Null);
++        if !rows.is_empty() {
++            if column.default.is_none() {
++                return errinput!(
++                    "non-empty table {tname} requires a default value for NOT NULL column {cname}"
++                );
++            }
++            if let Some(target) = &column.references
++                && value != Value::Null
++                && self.get_row(target, &value)?.is_none()
++            {
++                return errinput!("reference {value} not in table {target}");
++            }
++            if column.unique && rows.len() >= 2 && !value.is_undefined() {
++                return errinput!("value {value} already in unique column {cname}");
++            }
++        }
++
++        // Write the schema first, which fails on a write conflict or in a
++        // read-only transaction before anything else is changed.
++        self.txn.set(&Key::Table(tname.into()).encode(), altered.encode())?;
++        let mut ids = BTreeSet::new();
++        for (key, row) in rows.iter_mut() {
++            ids.insert(row[table.primary_key].clone());
++            row.push(value.clone());
++            self.txn.set(key, row.encode())?;
++        }
++        if column.index && !ids.is_empty() {
++            let key = Key::Index(tname.into(), cname.into(), (&value).into()).encode();
++            self.txn.set(&key, ids.encode())?;
++        }
++        Ok(())
++    }
++
++    /// ALTER TABLE DROP COLUMN. All checks are done before writing anything.
++    fn drop_column(&self, table: &mut Table, name: &str) -> Result<()> {
++        let Some(index) = table.columns.iter().position(|c| c.name == name) else {
++            return errinput!("unknown column {name} in table {}", table.name);
++        };
++        if index == table.primary_key {
++            return errinput!("can't drop primary key column {name} of table {}", table.name);
++        }
++        let rows = self.raw_rows(&table.name)?;
++
++        let column = table.columns.remove(index);
++        if index < table.primary_key {
++            table.primary_key -= 1;
++        }
++        self.txn.set(&Key::Table((&table.name).into()).encode(), table.encode())?;
++        for (key, mut row) in rows {
++            row.remove(index);
++            self.txn.set(&key, row.encode())?;
++        }
++        if column.index {
++            self.delete_index(&table.name, &column.name)?;
++        }
++        self.update_statistics(&table.name, |s| {
++            s.columns.remove(name);
++        })
++    }
++
++    /// ALTER TABLE RENAME COLUMN. All checks are done before writing anything.
++    fn rename_column(&self, table: &mut Table, from: &str, to: String) -> Result<()> {
++        let Some(index) = table.columns.iter().position(|c| c.name == from) else {
++            return errinput!("unknown column {from} in table {}", table.name);
++        };
++        if table.columns.iter().any(|c| c.name == to) {
++            return errinput!("column {to} already exists in table {}", table.name);
++        }
++        if to.is_empty() {
++            return errinput!("column name can't be empty");
++        }
++        table.columns[index].name = to.clone();
++        self.txn.set(&Key::Table((&table.name).into()).encode(), table.encode())?;
++
++        // Move the index entries to the new column name.
++        if table.columns[index].index {
++            let prefix = KeyPrefix::Index((&table.name).into(), from.into()).encode();
++            let entries: Vec<_> = self.txn.scan_prefix(&prefix).collect::<Result<_>>()?;
++            for (key, ids) in entries {
++                let Key::Index(_, _, value) = Key::decode(&key)? else {
++                    return crate::errdata!("invalid index key");
++                };
++                self.txn.delete(&key)?;
++                let key = Key::Index((&table.name).into(), (&to).into(), value).encode();
++                self.txn.set(&key, ids)?;
++            }
++        }
++        self.update_statistics(&table.name, |s| {
++            if let Some(column) = s.columns.remove(from) {
++                s.columns.insert(to, column);
++            }
++        })
++    }
++
+     /// Returns all tables referencing a table, as (table, column index) pairs.
+     /// This includes any references from the table itself.
+     fn table_references(&self, table: &str) -> Result<Vec<(Table, Vec<usize>)>> {
+@@ -396,6 +537,15 @@ impl<E: storage::Engine> Catalog for Transaction<E> {
+         Ok(true)
+     }
+ 
++    fn alter_table(&self, name: &str, action: AlterAction) -> Result<()> {
++        let mut table = self.must_get_table(name)?;
++        match action {
++            AlterAction::AddColumn(column) => self.add_column(&mut table, column),
++            AlterAction::DropColumn(column) => self.drop_column(&mut table, &column),
++            AlterAction::RenameColumn { from, to } => self.rename_column(&mut table, &from, to),
++        }
++    }
++
+     fn get_table(&self, table: &str) -> Result<Option<Table>> {
+         self.txn.get(&Key::Table(table.into()).encode())?.map(|v| Table::decode(&v)).transpose()
+     }
+diff --git a/src/sql/engine/raft.rs b/src/sql/engine/raft.rs
+index 914a1b6..39b06d8 100644
+--- a/src/sql/engine/raft.rs
++++ b/src/sql/engine/raft.rs
+@@ -10,7 +10,7 @@ use crate::encoding::{self, Value as _, bincode};
+ use crate::errdata;
+ use crate::error::Result;
+ use crate::raft;
+-use crate::sql::types::{Expression, Row, Rows, Table, TableStatistics, Value};
++use crate::sql::types::{AlterAction, Expression, Row, Rows, Table, TableStatistics, Value};
+ use crate::storage::{self, mvcc};
+ 
+ /// A read command, submitted via Raft and executed on the leader. Each command
+@@ -77,6 +77,9 @@ pub enum Write<'a> {
+         table: Cow<'a, str>,
+         statistics: TableStatistics,
+     },
++
++    // New variants must be appended, since the enum is stored in the Raft log.
++    AlterTable { txn: Cow<'a, mvcc::TransactionState>, table: Cow<'a, str>, action: AlterAction },
+ }
+ 
+ impl encoding::Value for Write<'_> {}
+@@ -277,6 +280,14 @@ impl Catalog for Transaction<'_> {
+         })
+     }
+ 
++    fn alter_table(&self, table: &str, action: AlterAction) -> Result<()> {
++        self.raft.write(Write::AlterTable {
++            txn: (&self.state).into(),
++            table: table.into(),
++            action,
++        })
++    }
++
+     fn get_table(&self, table: &str) -> Result<Option<Table>> {
+         self.raft.read(Read::GetTable { txn: (&self.state).into(), table: table.into() })
+     }
+@@ -361,6 +372,10 @@ impl<E: storage::Engine> State<E> {
+             Write::SetTableStatistics { txn, table, statistics } => bincode::serialize(
+                 &self.local.resume(txn.into_owned())?.set_table_statistics(&table, statistics)?,
+             ),
++
++            Write::AlterTable { txn, table, action } => bincode::serialize(
++                &self.local.resume(txn.into_owned())?.alter_table(&table, action)?,
++            ),
+         })
+     }
+ }
+diff --git a/src/sql/execution/executor.rs b/src/sql/execution/executor.rs
+index 995f769..afabc68 100644
+--- a/src/sql/execution/executor.rs
++++ b/src/sql/execution/executor.rs
+@@ -70,6 +70,12 @@ impl<'a, T: Transaction> Executor<'a, T> {
+                 ExecutionResult::DropTable { name, existed }
+             }
+ 
++            // ALTER TABLE
++            Plan::AlterTable { table, action } => {
++                self.txn.alter_table(&table, action)?;
++                ExecutionResult::AlterTable { name: table }
++            }
++
+             // DELETE
+             Plan::Delete { table, primary_key, source } => {
+                 let source = self.execute_node(source)?;
+@@ -340,6 +346,7 @@ pub(super) fn build_row(
+ pub enum ExecutionResult {
+     CreateTable { name: String },
+     DropTable { name: String, existed: bool },
++    AlterTable { name: String },
+     Delete { count: u64 },
+     Insert { count: u64 },
+     Update { count: u64 },
+diff --git a/src/sql/execution/session.rs b/src/sql/execution/session.rs
+index 76d8fed..321a260 100644
+--- a/src/sql/execution/session.rs
++++ b/src/sql/execution/session.rs
+@@ -232,6 +232,7 @@ pub enum StatementResult {
+     // New variants must be appended, since the enum is a network protocol.
+     Analyze { tables: Vec<String> },
+     Export { format: ast::ExportFormat, lines: Vec<String> },
++    AlterTable { name: String },
+ }
+ 
+ /// Converts an execution result into a statement result.
+@@ -242,6 +243,7 @@ impl TryFrom<ExecutionResult> for StatementResult {
+         Ok(match result {
+             ExecutionResult::CreateTable { name } => Self::CreateTable { name },
+             ExecutionResult::DropTable { name, existed } => Self::DropTable { name, existed },
++            ExecutionResult::AlterTable { name } => Self::AlterTable { name },
+             ExecutionResult::Delete { count } => Self::Delete { count },
+             ExecutionResult::Insert { count } => Self::Insert { count },
+             ExecutionResult::Update { count } => Self::Update { count },
+diff --git a/src/sql/json.rs b/src/sql/json.rs
+index b2d7560..a4bbd6d 100644
+--- a/src/sql/json.rs
++++ b/src/sql/json.rs
+@@ -60,6 +60,7 @@ pub fn result(result: &StatementResult) -> Json {
+             ("table", name.into()),
+             ("existed", (*existed).into()),
+         ]),
++        AlterTable { name } => Json::object([kind("alter_table"), ("table", name.into())]),
+         Delete { count } => Json::object([kind("delete"), ("count", (*count).into())]),
+         Insert { count } => Json::object([kind("insert"), ("count", (*count).into())]),
+         Update { count } => Json::object([kind("update"), ("count", (*count).into())]),
+@@ -98,6 +99,9 @@ pub fn plan(plan: &Plan) -> Json {
+         Plan::DropTable { name, .. } => {
+             Json::object([statement("drop_table"), ("table", name.into())])
+         }
++        Plan::AlterTable { table, .. } => {
++            Json::object([statement("alter_table"), ("table", table.into())])
++        }
+         Plan::Delete { table, source, .. } => Json::object([
+             statement("delete"),
+             ("table", table.into()),
+diff --git a/src/sql/parser/ast.rs b/src/sql/parser/ast.rs
+index 1f8453a..2dc33cb 100644
+--- a/src/sql/parser/ast.rs
++++ b/src/sql/parser/ast.rs
+@@ -39,6 +39,13 @@ pub enum Statement {
+         /// IF EXISTS: if true, don't error if the table doesn't exist.
+         if_exists: bool,
+     },
++    /// ALTER TABLE: adds, drops or renames a column of a table.
++    AlterTable {
++        /// The table to alter.
++        table: String,
++        /// The column change.
++        action: AlterAction,
++    },
+     /// DELETE: deletes rows from a table.
+     Delete {
+         /// The table to delete from.
+@@ -126,6 +133,15 @@ impl Statement {
+                     .map(|column| Column { default: opt(column.default), ..column })
+                     .collect(),
+             },
++            Self::AlterTable { table, action } => Self::AlterTable {
++                table,
++                action: match action {
++                    AlterAction::AddColumn(column) => {
++                        AlterAction::AddColumn(Column { default: opt(column.default), ..column })
++                    }
++                    action => action,
++                },
++            },
+             Self::Delete { table, r#where } => Self::Delete { table, r#where: opt(r#where) },
+             Self::Insert { table, columns, values } => Self::Insert {
+                 table,
+@@ -162,6 +178,17 @@ impl Statement {
+     }
+ }
+ 
++/// An ALTER TABLE action.
++#[derive(Debug)]
++pub enum AlterAction {
++    /// ADD [COLUMN]: adds a column as the last column.
++    AddColumn(Column),
++    /// DROP [COLUMN]: drops a column.
++    DropColumn(String),
++    /// RENAME [COLUMN] ... TO: renames a column.
++    RenameColumn { from: String, to: String },
++}
++
+ /// EXPORT formats.
+ #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+ pub enum ExportFormat {
+diff --git a/src/sql/parser/digest.rs b/src/sql/parser/digest.rs
+index 9e70c61..96de70d 100644
+--- a/src/sql/parser/digest.rs
++++ b/src/sql/parser/digest.rs
+@@ -21,7 +21,7 @@
+ use itertools::Itertools as _;
+ 
+ use super::ast::{
+-    Column, Direction, ExportFormat, Expression, From, ImportFormat, JoinType, Literal, Operator,
++    AlterAction, Column, Direction, ExportFormat, Expression, From, ImportFormat, JoinType, Literal, Operator,
+     Statement,
+ };
+ use super::format_ident;
+@@ -53,6 +53,21 @@ pub fn digest(statement: &Statement) -> String {
+             false => format!("DROP TABLE {}", format_ident(name)),
+         },
+ 
++        Statement::AlterTable { table, action } => {
++            let table = format_ident(table);
++            match action {
++                AlterAction::AddColumn(c) => format!("ALTER TABLE {table} ADD {}", column(c)),
++                AlterAction::DropColumn(c) => {
++                    format!("ALTER TABLE {table} DROP {}", format_ident(c))
++                }
++                AlterAction::RenameColumn { from, to } => format!(
++                    "ALTER TABLE {table} RENAME {} TO {}",
++                    format_ident(from),
++                    format_ident(to)
++                ),
++            }
++        }
++
+         Statement::Delete { table, r#where } => {
+             format!("DELETE FROM {}{}", format_ident(table), where_clause(r#where))
+         }
+diff --git a/src/sql/parser/lexer.rs b/src/sql/parser/lexer.rs
+index 7c89259..38ae7a0 100644
+--- a/src/sql/parser/lexer.rs
++++ b/src/sql/parser/lexer.rs
+@@ -86,6 +86,8 @@ impl From<Keyword> for Token {
+ /// Reserved SQL keywords.
+ #[derive(Clone, Copy, Debug, PartialEq)]
+ pub enum Keyword {
++    Add,
++    Alter,
+     Analyze,
+     And,
+     As,
+@@ -94,6 +96,7 @@ pub enum Keyword {
+     Bool,
+     Boolean,
+     By,
++    Column,
+     Commit,
+     Create,
+     Cross,
+@@ -140,6 +143,7 @@ pub enum Keyword {
+     Primary,
+     Read,
+     References,
++    Rename,
+     Right,
+     Rollback,
+     Select,
+@@ -153,6 +157,7 @@ pub enum Keyword {
+     Table,
+     Text,
+     Time,
++    To,
+     Transaction,
+     True,
+     Unique,
+@@ -172,6 +177,8 @@ impl TryFrom<&str> for Keyword {
+         // allocating a string to change the case. Assert this.
+         debug_assert!(value.chars().all(|c| !c.is_uppercase()), "keyword must be lowercase");
+         Ok(match value {
++            "add" => Self::Add,
++            "alter" => Self::Alter,
+             "analyze" => Self::Analyze,
+             "as" => Self::As,
+             "asc" => Self::Asc,
+@@ -180,6 +187,7 @@ impl TryFrom<&str> for Keyword {
+             "bool" => Self::Bool,
+             "boolean" => Self::Boolean,
+             "by" => Self::By,
++            "column" => Self::Column,
+             "commit" => Self::Commit,
+             "create" => Self::Create,
+             "cross" => Self::Cross,
+@@ -226,6 +234,7 @@ impl TryFrom<&str> for Keyword {
+             "primary" => Self::Primary,
+             "read" => Self::Read,
+             "references" => Self::References,
++            "rename" => Self::Rename,
+             "right" => Self::Right,
+             "rollback" => Self::Rollback,
+             "select" => Self::Select,
+@@ -239,6 +248,7 @@ impl TryFrom<&str> for Keyword {
+             "table" => Self::Table,
+             "text" => Self::Text,
+             "time" => Self::Time,
++            "to" => Self::To,
+             "transaction" => Self::Transaction,
+             "true" => Self::True,
+             "unique" => Self::Unique,
+@@ -256,6 +266,8 @@ impl Display for Keyword {
+     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+         // Display keywords as uppercase.
+         f.write_str(match self {
++            Self::Add => "ADD",
++            Self::Alter => "ALTER",
+             Self::Analyze => "ANALYZE",
+             Self::As => "AS",
+             Self::Asc => "ASC",
+@@ -264,6 +276,7 @@ impl Display for Keyword {
+             Self::Bool => "BOOL",
+             Self::Boolean => "BOOLEAN",
+             Self::By => "BY",
++            Self::Column => "COLUMN",
+             Self::Commit => "COMMIT",
+             Self::Create => "CREATE",
+             Self::Cross => "CROSS",
+@@ -310,6 +323,7 @@ impl Display for Keyword {
+             Self::Primary => "PRIMARY",
+             Self::Read => "READ",
+             Self::References => "REFERENCES",
++            Self::Rename => "RENAME",
+             Self::Right => "RIGHT",
+             Self::Rollback => "ROLLBACK",
+             Self::Select => "SELECT",
+@@ -323,6 +337,7 @@ impl Display for Keyword {
+             Self::Table => "TABLE",
+             Self::Text => "TEXT",
+             Self::Time => "TIME",
++            Self::To => "TO",
+             Self::Transaction => "TRANSACTION",
+             Self::True => "TRUE",
+             Self::Unique => "UNIQUE",
+diff --git a/src/sql/parser/parser.rs b/src/sql/parser/parser.rs
+index 8bded4a..8c53d97 100644
+--- a/src/sql/parser/parser.rs
++++ b/src/sql/parser/parser.rs
+@@ -127,6 +127,7 @@ impl Parser<'_> {
+ 
+             Token::Keyword(Keyword::Create) => self.parse_create_table(),
+             Token::Keyword(Keyword::Drop) => self.parse_drop_table(),
++            Token::Keyword(Keyword::Alter) => self.parse_alter_table(),
+ 
+             Token::Keyword(Keyword::Delete) => self.parse_delete(),
+             Token::Keyword(Keyword::Insert) => self.parse_insert(),
+@@ -269,6 +270,32 @@ impl Parser<'_> {
+         Ok(ast::Statement::DropTable { name, if_exists })
+     }
+ 
++    /// Parses an ALTER TABLE statement.
++    fn parse_alter_table(&mut self) -> Result<ast::Statement> {
++        self.expect(Keyword::Alter.into())?;
++        self.expect(Keyword::Table.into())?;
++        let table = self.next_ident()?;
++        let action = match self.next()? {
++            Token::Keyword(Keyword::Add) => {
++                self.skip(Keyword::Column.into());
++                ast::AlterAction::AddColumn(self.parse_create_table_column()?)
++            }
++            Token::Keyword(Keyword::Drop) => {
++                self.skip(Keyword::Column.into());
++                ast::AlterAction::DropColumn(self.next_ident()?)
++            }
++            Token::Keyword(Keyword::Rename) => {
++                self.skip(Keyword::Column.into());
++                let from = self.next_ident()?;
++                self.expect(Keyword::To.into())?;
++                let to = self.next_ident()?;
++                ast::AlterAction::RenameColumn { from, to }
++            }
++            token => return errinput!("unexpected token {token}"),
++        };
++        Ok(ast::Statement::AlterTable { table, action })
++    }
++
+     /// Parses a DELETE statement.
+     fn parse_delete(&mut self) -> Result<ast::Statement> {
+         self.expect(Keyword::Delete.into())?;
+diff --git a/src/sql/planner/plan.rs b/src/sql/planner/plan.rs
+index cc73f1f..4232c30 100644
+--- a/src/sql/planner/plan.rs
++++ b/src/sql/planner/plan.rs
+@@ -10,7 +10,7 @@ use crate::error::Result;
+ use crate::sql::engine::{Catalog, Transaction};
+ use crate::sql::execution::{ExecutionResult, Executor};
+ use crate::sql::parser::ast;
+-use crate::sql::types::{Expression, Label, Table, Value};
++use crate::sql::types::{AlterAction, Expression, Label, Table, Value};
+ 
+ /// A statement execution plan.
+ ///
+@@ -70,6 +70,10 @@ pub enum Plan {
+     /// A SELECT plan. Recursively executes the query plan tree and returns the
+     /// resulting rows.
+     Select(Node),
++
++    /// An ALTER TABLE plan. Adds, drops or renames a column of the table.
++    /// Errors if the table doesn't exist or the action is invalid.
++    AlterTable { table: String, action: AlterAction },
+ }
+ 
+ impl Plan {
+@@ -88,7 +92,7 @@ impl Plan {
+     pub fn optimize(self) -> Result<Self> {
+         let optimize = |node| OPTIMIZERS.iter().try_fold(node, |node, opt| opt.optimize(node));
+         Ok(match self {
+-            Self::CreateTable { .. } | Self::DropTable { .. } => self,
++            Self::CreateTable { .. } | Self::DropTable { .. } | Self::AlterTable { .. } => self,
+             Self::Delete { table, primary_key, source } => {
+                 Self::Delete { table, primary_key, source: optimize(source)? }
+             }
+@@ -435,6 +439,7 @@ impl Display for Plan {
+         match self {
+             Self::CreateTable { schema } => write!(f, "CreateTable: {}", schema.name),
+             Self::DropTable { name: table, .. } => write!(f, "DropTable: {table}"),
++            Self::AlterTable { table, .. } => write!(f, "AlterTable: {table}"),
+             Self::Delete { table, source, .. } => {
+                 write!(f, "Delete: {table}")?;
+                 source.format(f, "", false, true)
+diff --git a/src/sql/planner/planner.rs b/src/sql/planner/planner.rs
+index 580fd7f..e57d0da 100644
+--- a/src/sql/planner/planner.rs
++++ b/src/sql/planner/planner.rs
+@@ -7,7 +7,7 @@ use crate::errinput;
+ use crate::error::Result;
+ use crate::sql::engine::Catalog;
+ use crate::sql::parser::ast;
+-use crate::sql::types::{Column, Expression, Label, Table, Value};
++use crate::sql::types::{AlterAction, Column, Expression, Label, Table, Value};
+ 
+ /// The planner builds an execution plan from a parsed Abstract Syntax Tree,
+ /// using the catalog for schema information.
+@@ -34,6 +34,7 @@ impl<'a, C: Catalog> Planner<'a, C> {
+         match statement {
+             CreateTable { name, columns } => self.build_create_table(name, columns),
+             DropTable { name, if_exists } => self.build_drop_table(name, if_exists),
++            AlterTable { table, action } => self.build_alter_table(table, action),
+ 
+             Delete { table, r#where } => self.build_delete(table, r#where),
+             Insert { table, columns, values } => self.build_insert(table, columns, values),
+@@ -65,28 +66,49 @@ impl<'a, C: Catalog> Planner<'a, C> {
+         if columns.iter().filter(|c| c.primary_key).count() > 1 {
+             return errinput!("multiple primary keys for table {name}");
+         }
+-        let columns = columns
+-            .into_iter()
+-            .map(|c| {
+-                let nullable = c.nullable.unwrap_or(!c.primary_key);
+-                Ok(Column {
+-                    name: c.name,
+-                    datatype: c.datatype,
+-                    nullable,
+-                    default: match c.default {
+-                        Some(expr) => Some(Self::build_constant_value(expr)?),
+-                        None if nullable => Some(Value::Null),
+-                        None => None,
+-                    },
+-                    unique: c.unique || c.primary_key,
+-                    index: (c.index || c.unique || c.references.is_some()) && !c.primary_key,
+-                    references: c.references,
+-                })
+-            })
+-            .collect::<Result<_>>()?;
++        let columns = columns.into_iter().map(Self::build_column).collect::<Result<_>>()?;
+         Ok(Plan::CreateTable { schema: Table { name, primary_key, columns } })
+     }
+ 
++    /// Builds a table column from an AST column definition.
++    fn build_column(c: ast::Column) -> Result<Column> {
++        let nullable = c.nullable.unwrap_or(!c.primary_key);
++        Ok(Column {
++            name: c.name,
++            datatype: c.datatype,
++            nullable,
++            default: match c.default {
++                Some(expr) => Some(Self::build_constant_value(expr)?),
++                None if nullable => Some(Value::Null),
++                None => None,
++            },
++            unique: c.unique || c.primary_key,
++            index: (c.index || c.unique || c.references.is_some()) && !c.primary_key,
++            references: c.references,
++        })
++    }
++
++    /// Builds an ALTER TABLE plan. The remaining validation happens during
++    /// execution via Catalog::alter_table().
++    fn build_alter_table(&self, table: String, action: ast::AlterAction) -> Result<Plan> {
++        let table = self.catalog.must_get_table(&table)?;
++        let action = match action {
++            ast::AlterAction::AddColumn(column) => {
++                if column.primary_key {
++                    return errinput!(
++                        "can't add primary key column {} to table {}",
++                        column.name,
++                        table.name
++                    );
++                }
++                AlterAction::AddColumn(Self::build_column(column)?)
++            }
++            ast::AlterAction::DropColumn(column) => AlterAction::DropColumn(column),
++            ast::AlterAction::RenameColumn { from, to } => AlterAction::RenameColumn { from, to },
++        };
++        Ok(Plan::AlterTable { table: table.name, action })
++    }
++
+     /// Builds a DROP TABLE plan.
+     fn build_drop_table(&self, name: String, if_exists: bool) -> Result<Plan> {
+         Ok(Plan::DropTable { name, if_exists })
+diff --git a/src/sql/types/mod.rs b/src/sql/types/mod.rs
+index 1aac697..28d887b 100644
+--- a/src/sql/types/mod.rs
++++ b/src/sql/types/mod.rs
+@@ -6,6 +6,6 @@ mod statistics;
+ mod value;
+ 
+ pub use expression::Expression;
+-pub use schema::{Column, Table};
++pub use schema::{AlterAction, Column, Table};
+ pub use statistics::{ColumnStatistics, TableStatistics};
+ pub use value::{DataType, Label, Row, Rows, Value};
+diff --git a/src/sql/types/schema.rs b/src/sql/types/schema.rs
+index c60b03b..e96827b 100644
+--- a/src/sql/types/schema.rs
++++ b/src/sql/types/schema.rs
+@@ -11,8 +11,8 @@ use crate::sql::parser::format_ident;
+ 
+ /// A table schema, which specifies its data structure and constraints.
+ ///
+-/// Tables can't change after they are created. There is no ALTER TABLE nor
+-/// CREATE/DROP INDEX, only CREATE TABLE and DROP TABLE.
++/// Tables can only change by adding, dropping and renaming columns (ALTER
++/// TABLE). There is no CREATE/DROP INDEX.
+ #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+ pub struct Table {
+     /// The table name. Unique identifier for the table. Can't be empty.
+@@ -52,6 +52,17 @@ pub struct Column {
+     pub references: Option<String>,
+ }
+ 
++/// An ALTER TABLE action.
++#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
++pub enum AlterAction {
++    /// Adds a column as the last column. Never a primary key.
++    AddColumn(Column),
++    /// Drops a column by name.
++    DropColumn(String),
++    /// Renames a column.
++    RenameColumn { from: String, to: String },
++}
++
+ // Formats the table as a SQL CREATE TABLE statement.
+ impl Display for Table {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+diff --git a/src/sql/testscripts/task/alter_table_errors b/src/sql/testscripts/task/alter_table_errors
+new file mode 100644
+index 0000000..8a71b06
+--- /dev/null
++++ b/src/sql/testscripts/task/alter_table_errors
+@@ -0,0 +1,106 @@
++# ALTER TABLE syntax errors, checks, and transactions.
++
++> CREATE TABLE t (id INT PRIMARY KEY, v STRING)
++> CREATE TABLE empty (id INT PRIMARY KEY)
++> CREATE TABLE one (id INT PRIMARY KEY)
++> INSERT INTO t VALUES (1, 'a'), (2, 'b')
++> INSERT INTO one VALUES (1)
++!> ALTER t ADD c INT
++!> ALTER TABLE 1 DROP c
++!> ALTER TABLE t MODIFY v INT
++!> ALTER TABLE t ADD COLUMN c BLOB
++!> ALTER TABLE t ADD c INT NULL NOT NULL
++!> ALTER TABLE t ADD c INT TO
++!> ALTER TABLE t ADD COLUMN c INT, ADD COLUMN d INT
++!> ALTER TABLE t
++!> ALTER TABLE t DROP
++!> ALTER TABLE t RENAME v TO
++!> ALTER TABLE t RENAME COLUMN v w
++!> ALTER TABLE t ADD column INT
++!> ALTER TABLE t DROP COLUMN column
++!> ALTER TABLE t DROP COLUMN IF EXISTS v
++!> ALTER TABLE t RENAME TO u
++!> ALTER TABLE nope ADD c INT PRIMARY KEY
++!> ALTER TABLE t ADD c INT PRIMARY KEY
++!> ALTER TABLE empty ADD c INT PRIMARY KEY
++!> ALTER TABLE t ADD c INT DEFAULT id
++!> ALTER TABLE t ADD COLUMN ID STRING
++!> ALTER TABLE t ADD COLUMN "" INT
++!> ALTER TABLE t ADD c FLOAT DEFAULT 1
++!> ALTER TABLE t ADD c INT NOT NULL DEFAULT NULL
++!> ALTER TABLE t ADD c INT REFERENCES x
++!> ALTER TABLE t ADD c STRING REFERENCES t2
++!> ALTER TABLE t ADD c STRING REFERENCES one
++!> ALTER TABLE t ADD c INT NOT NULL
++!> ALTER TABLE t ADD c INT DEFAULT 9 REFERENCES one
++!> ALTER TABLE t ADD c INT UNIQUE DEFAULT 7
++!> ALTER TABLE t DROP nope
++!> ALTER TABLE t DROP id
++!> ALTER TABLE t RENAME nope TO x
++!> ALTER TABLE t RENAME v TO v
++!> ALTER TABLE t RENAME v TO V
++!> ALTER TABLE t RENAME v TO id
++!> ALTER TABLE t RENAME v TO ""
++!> CREATE TABLE add (id INT PRIMARY KEY)
++!> SELECT 1 AS to
++---
++Error: invalid input: expected token TABLE, found t
++Error: invalid input: expected identifier, got 1
++Error: invalid input: unexpected token modify
++Error: invalid input: unexpected token blob
++Error: invalid input: nullability already set for column c
++Error: invalid input: unexpected keyword TO
++Error: invalid input: unexpected token ,
++Error: invalid input: unexpected end of input
++Error: invalid input: unexpected end of input
++Error: invalid input: unexpected end of input
++Error: invalid input: expected token TO, found w
++Error: invalid input: expected identifier, got INT
++Error: invalid input: expected identifier, got COLUMN
++Error: invalid input: expected identifier, got IF
++Error: invalid input: expected identifier, got TO
++Error: invalid input: table nope does not exist
++Error: invalid input: can't add primary key column c to table t
++Error: invalid input: can't add primary key column c to table empty
++Error: invalid input: expression must be constant, found column id
++Error: invalid input: column id already exists in table t
++Error: invalid input: column name can't be empty
++Error: invalid input: invalid default type INTEGER for FLOAT column c
++Error: invalid input: invalid NULL default for non-nullable column c
++Error: invalid input: unknown table x referenced by column c
++Error: invalid input: unknown table t2 referenced by column c
++Error: invalid input: can't reference INTEGER primary key of one from STRING column c
++Error: invalid input: non-empty table t requires a default value for NOT NULL column c
++Error: invalid input: reference 9 not in table one
++Error: invalid input: value 7 already in unique column c
++Error: invalid input: unknown column nope in table t
++Error: invalid input: can't drop primary key column id of table t
++Error: invalid input: unknown column nope in table t
++Error: invalid input: column v already exists in table t
++Error: invalid input: column v already exists in table t
++Error: invalid input: column id already exists in table t
++Error: invalid input: column name can't be empty
++Error: invalid input: expected identifier, got ADD
++Error: invalid input: expected identifier, got TO
++
++# Succeeds on empty tables.
++> ALTER TABLE empty ADD c INT NOT NULL
++> ALTER TABLE empty ADD d INT DEFAULT 9 REFERENCES one
++> ALTER TABLE one ADD COLUMN u INT UNIQUE DEFAULT 0
++schema empty one
++---
++CREATE TABLE empty (
++  id INTEGER PRIMARY KEY,
++  c INTEGER NOT NULL,
++  d INTEGER DEFAULT 9 INDEX REFERENCES one
++)
++CREATE TABLE one (
++  id INTEGER PRIMARY KEY,
++  u INTEGER DEFAULT 0 UNIQUE INDEX
++)
++
++!> INSERT INTO one VALUES (2)
++!> INSERT INTO empty (id) VALUES (1)
++---
++Error: invalid input: value 0 already in unique column u
++Error: invalid input: no value given for column c with no default
+diff --git a/src/sql/testscripts/task/alter_table_more b/src/sql/testscripts/task/alter_table_more
+new file mode 100644
+index 0000000..4fb6a48
+--- /dev/null
++++ b/src/sql/testscripts/task/alter_table_more
+@@ -0,0 +1,56 @@
++# More ALTER TABLE behaviour.
++
++> CREATE TABLE dept (id INT PRIMARY KEY, name STRING)
++> INSERT INTO dept VALUES (1, 'eng'), (2, 'ops')
++> CREATE TABLE emp (emp_no INT PRIMARY KEY, label STRING INDEX, dept INT)
++> INSERT INTO emp VALUES (10, 'a', 1), (11, 'b', 2)
++> ANALYZE emp
++> ALTER TABLE emp ADD COLUMN dept_id INT DEFAULT 1 REFERENCES dept
++> ALTER TABLE emp RENAME COLUMN label TO title
++> ALTER TABLE emp DROP dept
++[plan]> SELECT * FROM emp WHERE title = 'a'
++[plan]> ALTER TABLE emp ADD COLUMN x INT
++dump
++schema emp
++> SHOW STATISTICS emp
++---
++IndexLookup: emp.title ('a')
++10, 'a', 1
++AlterTable: emp
++mvcc:NextVersion → 10 ["\x00" → "\n"]
++mvcc:Version(sql:Table(dept), 1) → CREATE TABLE dept ( id INTEGER PRIMARY KEY, name STRING DEFAULT NULL ) ["\x04\x00\xffdept\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01" → "\x01\x1c\x04dept\x00\x02\x02id\x01\x00\x00\x01\x00\x00\x04name\x03\x01\x01\x00\x00\x00\x00"]
++mvcc:Version(sql:Table(emp), 3) → CREATE TABLE emp ( emp_no INTEGER PRIMARY KEY, label STRING DEFAULT NULL INDEX, dept INTEGER DEFAULT NULL ) ["\x04\x00\xffemp\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x03" → "\x01,\x03emp\x00\x03\x06emp_no\x01\x00\x00\x01\x00\x00\x05label\x03\x01\x01\x00\x00\x01\x00\x04dept\x01\x01\x01\x00\x00\x00\x00"]
++mvcc:Version(sql:Table(emp), 6) → CREATE TABLE emp ( emp_no INTEGER PRIMARY KEY, label STRING DEFAULT NULL INDEX, dept INTEGER DEFAULT NULL, dept_id INTEGER DEFAULT 1 INDEX REFERENCES dept ) ["\x04\x00\xffemp\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x06" → "\x01A\x03emp\x00\x04\x06emp_no\x01\x00\x00\x01\x00\x00\x05label\x03\x01\x01\x00\x00\x01\x00\x04dept\x01\x01\x01\x00\x00\x00\x00\x07dept_id\x01\x01\x01\x02\x02\x00\x01\x01\x04dept"]
++mvcc:Version(sql:Table(emp), 7) → CREATE TABLE emp ( emp_no INTEGER PRIMARY KEY, title STRING DEFAULT NULL INDEX, dept INTEGER DEFAULT NULL, dept_id INTEGER DEFAULT 1 INDEX REFERENCES dept ) ["\x04\x00\xffemp\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x07" → "\x01A\x03emp\x00\x04\x06emp_no\x01\x00\x00\x01\x00\x00\x05title\x03\x01\x01\x00\x00\x01\x00\x04dept\x01\x01\x01\x00\x00\x00\x00\x07dept_id\x01\x01\x01\x02\x02\x00\x01\x01\x04dept"]
++mvcc:Version(sql:Table(emp), 8) → CREATE TABLE emp ( emp_no INTEGER PRIMARY KEY, title STRING DEFAULT NULL INDEX, dept_id INTEGER DEFAULT 1 INDEX REFERENCES dept ) ["\x04\x00\xffemp\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x08" → "\x015\x03emp\x00\x03\x06emp_no\x01\x00\x00\x01\x00\x00\x05title\x03\x01\x01\x00\x00\x01\x00\x07dept_id\x01\x01\x01\x02\x02\x00\x01\x01\x04dept"]
++mvcc:Version(sql:Table(emp), 9) → CREATE TABLE emp ( emp_no INTEGER PRIMARY KEY, title STRING DEFAULT NULL INDEX, dept_id INTEGER DEFAULT 1 INDEX REFERENCES dept, x INTEGER DEFAULT NULL ) ["\x04\x00\xffemp\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\t" → "\x01>\x03emp\x00\x04\x06emp_no\x01\x00\x00\x01\x00\x00\x05title\x03\x01\x01\x00\x00\x01\x00\x07dept_id\x01\x01\x01\x02\x02\x00\x01\x01\x04dept\x01x\x01\x01\x01\x00\x00\x00\x00"]
++mvcc:Version(sql:Index(emp.dept_id, 1), 6) → 10,11 ["\x04\x01emp\x00\xff\x00\xffdept_id\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x06" → "\x01\x05\x02\x02\x14\x02\x16"]
++mvcc:Version(sql:Index(emp.label, 'a'), 4) → 10 ["\x04\x01emp\x00\xff\x00\xfflabel\x00\xff\x00\xff\x04a\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x04" → "\x01\x03\x01\x02\x14"]
++mvcc:Version(sql:Index(emp.label, 'a'), 7) → None ["\x04\x01emp\x00\xff\x00\xfflabel\x00\xff\x00\xff\x04a\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x07" → "\x00"]
++mvcc:Version(sql:Index(emp.label, 'b'), 4) → 11 ["\x04\x01emp\x00\xff\x00\xfflabel\x00\xff\x00\xff\x04b\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x04" → "\x01\x03\x01\x02\x16"]
++mvcc:Version(sql:Index(emp.label, 'b'), 7) → None ["\x04\x01emp\x00\xff\x00\xfflabel\x00\xff\x00\xff\x04b\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x07" → "\x00"]
++mvcc:Version(sql:Index(emp.title, 'a'), 7) → 10 ["\x04\x01emp\x00\xff\x00\xfftitle\x00\xff\x00\xff\x04a\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x07" → "\x01\x03\x01\x02\x14"]
++mvcc:Version(sql:Index(emp.title, 'b'), 7) → 11 ["\x04\x01emp\x00\xff\x00\xfftitle\x00\xff\x00\xff\x04b\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x07" → "\x01\x03\x01\x02\x16"]
++mvcc:Version(sql:Row(dept, 1), 2) → 1,'eng' ["\x04\x02dept\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02" → "\x01\x08\x02\x02\x02\x04\x03eng"]
++mvcc:Version(sql:Row(dept, 2), 2) → 2,'ops' ["\x04\x02dept\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02" → "\x01\x08\x02\x02\x04\x04\x03ops"]
++mvcc:Version(sql:Row(emp, 10), 4) → 10,'a',1 ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\n\x00\x00\x00\x00\x00\x00\x00\x00\x00\x04" → "\x01\x08\x03\x02\x14\x04\x01a\x02\x02"]
++mvcc:Version(sql:Row(emp, 10), 6) → 10,'a',1,1 ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\n\x00\x00\x00\x00\x00\x00\x00\x00\x00\x06" → "\x01\n\x04\x02\x14\x04\x01a\x02\x02\x02\x02"]
++mvcc:Version(sql:Row(emp, 10), 8) → 10,'a',1 ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\n\x00\x00\x00\x00\x00\x00\x00\x00\x00\x08" → "\x01\x08\x03\x02\x14\x04\x01a\x02\x02"]
++mvcc:Version(sql:Row(emp, 10), 9) → 10,'a',1,NULL ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\n\x00\x00\x00\x00\x00\x00\x00\x00\x00\t" → "\x01\t\x04\x02\x14\x04\x01a\x02\x02\x00"]
++mvcc:Version(sql:Row(emp, 11), 4) → 11,'b',2 ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x0b\x00\x00\x00\x00\x00\x00\x00\x00\x00\x04" → "\x01\x08\x03\x02\x16\x04\x01b\x02\x04"]
++mvcc:Version(sql:Row(emp, 11), 6) → 11,'b',2,1 ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x0b\x00\x00\x00\x00\x00\x00\x00\x00\x00\x06" → "\x01\n\x04\x02\x16\x04\x01b\x02\x04\x02\x02"]
++mvcc:Version(sql:Row(emp, 11), 8) → 11,'b',1 ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x0b\x00\x00\x00\x00\x00\x00\x00\x00\x00\x08" → "\x01\x08\x03\x02\x16\x04\x01b\x02\x02"]
++mvcc:Version(sql:Row(emp, 11), 9) → 11,'b',1,NULL ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x0b\x00\x00\x00\x00\x00\x00\x00\x00\x00\t" → "\x01\t\x04\x02\x16\x04\x01b\x02\x02\x00"]
++mvcc:Version(sql:Statistics(emp), 5) → rows=2 dept(nulls=0 distinct=2 min=1 max=2 top=1×1) emp_no(nulls=0 distinct=2 min=10 max=11 top=10×1) label(nulls=0 distinct=2 min='a' max='b' top='a'×1 avg_length=1.0) ["\x04\x03emp\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x05" → "\x01F\x02\x03\x04dept\x00\x02\x01\x02\x02\x01\x02\x04\x01\x02\x02\x01\x00\x06emp_no\x00\x02\x01\x02\x14\x01\x02\x16\x01\x02\x14\x01\x00\x05label\x00\x02\x01\x04\x01a\x01\x04\x01b\x01\x04\x01a\x01\x01\x00\x00\x00\x00\x00\x00\xf0?"]
++mvcc:Version(sql:Statistics(emp), 7) → rows=2 dept(nulls=0 distinct=2 min=1 max=2 top=1×1) emp_no(nulls=0 distinct=2 min=10 max=11 top=10×1) title(nulls=0 distinct=2 min='a' max='b' top='a'×1 avg_length=1.0) ["\x04\x03emp\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x07" → "\x01F\x02\x03\x04dept\x00\x02\x01\x02\x02\x01\x02\x04\x01\x02\x02\x01\x00\x06emp_no\x00\x02\x01\x02\x14\x01\x02\x16\x01\x02\x14\x01\x00\x05title\x00\x02\x01\x04\x01a\x01\x04\x01b\x01\x04\x01a\x01\x01\x00\x00\x00\x00\x00\x00\xf0?"]
++mvcc:Version(sql:Statistics(emp), 8) → rows=2 emp_no(nulls=0 distinct=2 min=10 max=11 top=10×1) title(nulls=0 distinct=2 min='a' max='b' top='a'×1 avg_length=1.0) ["\x04\x03emp\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x08" → "\x014\x02\x02\x06emp_no\x00\x02\x01\x02\x14\x01\x02\x16\x01\x02\x14\x01\x00\x05title\x00\x02\x01\x04\x01a\x01\x04\x01b\x01\x04\x01a\x01\x01\x00\x00\x00\x00\x00\x00\xf0?"]
++CREATE TABLE emp (
++  emp_no INTEGER PRIMARY KEY,
++  title STRING DEFAULT NULL INDEX,
++  dept_id INTEGER DEFAULT 1 INDEX REFERENCES dept,
++  x INTEGER DEFAULT NULL
++)
++'emp_no', 2, 0, 2, 10, 11, 10, 1, NULL
++'title', 2, 0, 2, 'a', 'b', 'a', 1, 1.0
++'dept_id', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
++'x', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+diff --git a/src/sql/testscripts/task/alter_table_txn b/src/sql/testscripts/task/alter_table_txn
+new file mode 100644
+index 0000000..8834f01
+--- /dev/null
++++ b/src/sql/testscripts/task/alter_table_txn
+@@ -0,0 +1,74 @@
++# ALTER TABLE in transactions.
++
++> CREATE TABLE t (id INT PRIMARY KEY, v STRING)
++> INSERT INTO t VALUES (1, 'a'), (2, 'b')
++---
++ok
++
++# Failed statement in a transaction changes nothing.
++> BEGIN
++!> ALTER TABLE t ADD COLUMN u INT UNIQUE DEFAULT 7
++schema t
++> SELECT * FROM t
++> ALTER TABLE t ADD COLUMN u INT INDEX
++> SELECT * FROM t WHERE u IS NULL
++> ROLLBACK
++schema t
++---
++Error: invalid input: value 7 already in unique column u
++CREATE TABLE t (
++  id INTEGER PRIMARY KEY,
++  v STRING DEFAULT NULL
++)
++1, 'a'
++2, 'b'
++1, 'a', NULL
++2, 'b', NULL
++CREATE TABLE t (
++  id INTEGER PRIMARY KEY,
++  v STRING DEFAULT NULL
++)
++
++# Isolation and conflicts.
++a:> BEGIN
++b:> BEGIN
++a:> ALTER TABLE t DROP v
++a:> SELECT * FROM t
++b:> SELECT * FROM t
++b:!> ALTER TABLE t ADD c INT
++b:> ROLLBACK
++a:> COMMIT
++> SELECT * FROM t
++---
++a: 1
++a: 2
++b: 1, 'a'
++b: 2, 'b'
++b: Error: serialization failure, retry transaction
++1
++2
++
++> BEGIN READ ONLY
++!> ALTER TABLE t ADD c INT
++!> ALTER TABLE t DROP id
++> COMMIT
++---
++Error: read-only transaction
++Error: invalid input: can't drop primary key column id of table t
++
++> BEGIN
++> ALTER TABLE t ADD c INT DEFAULT 5 INDEX
++> ROLLBACK
++> SELECT * FROM t
++dump
++---
++1
++2
++mvcc:NextVersion → 7 ["\x00" → "\x07"]
++mvcc:TxnActiveSnapshot(5) → {4} ["\x02\x00\x00\x00\x00\x00\x00\x00\x05" → "\x01\x04"]
++mvcc:Version(sql:Table(t), 1) → CREATE TABLE t ( id INTEGER PRIMARY KEY, v STRING DEFAULT NULL ) ["\x04\x00\xfft\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01" → "\x01\x16\x01t\x00\x02\x02id\x01\x00\x00\x01\x00\x00\x01v\x03\x01\x01\x00\x00\x00\x00"]
++mvcc:Version(sql:Table(t), 4) → CREATE TABLE t ( id INTEGER PRIMARY KEY ) ["\x04\x00\xfft\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x04" → "\x01\r\x01t\x00\x01\x02id\x01\x00\x00\x01\x00\x00"]
++mvcc:Version(sql:Row(t, 1), 2) → 1,'a' ["\x04\x02t\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02" → "\x01\x06\x02\x02\x02\x04\x01a"]
++mvcc:Version(sql:Row(t, 1), 4) → 1 ["\x04\x02t\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x04" → "\x01\x03\x01\x02\x02"]
++mvcc:Version(sql:Row(t, 2), 2) → 2,'b' ["\x04\x02t\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02" → "\x01\x06\x02\x02\x04\x04\x01b"]
++mvcc:Version(sql:Row(t, 2), 4) → 2 ["\x04\x02t\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x04" → "\x01\x03\x01\x02\x04"]
+diff --git a/tests/scripts/task/alter_table_cluster b/tests/scripts/task/alter_table_cluster
+new file mode 100644
+index 0000000..900b000
+--- /dev/null
++++ b/tests/scripts/task/alter_table_cluster
+@@ -0,0 +1,19 @@
++cluster nodes=3
++---
++ok
++
++c1:> CREATE TABLE t (id INT PRIMARY KEY, name STRING INDEX, note STRING)
++c1:> INSERT INTO t VALUES (1, 'a', 'x'), (2, 'b', 'y')
++c1:> ALTER TABLE t ADD COLUMN score INT NOT NULL DEFAULT 3 INDEX
++c1:> ALTER TABLE t RENAME COLUMN name TO label
++c1:> ALTER TABLE t DROP COLUMN note
++c2:> SELECT * FROM t
++c3:table t
++---
++c2: 1, 'a', 3
++c2: 2, 'b', 3
++c3: CREATE TABLE t (
++c3:   id INTEGER PRIMARY KEY,
++c3:   label STRING DEFAULT NULL INDEX,
++c3:   score INTEGER NOT NULL DEFAULT 3 INDEX
++c3: )

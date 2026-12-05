@@ -1,0 +1,1440 @@
+diff --git a/docs/sql.md b/docs/sql.md
+index 983462d..374ce43 100644
+--- a/docs/sql.md
++++ b/docs/sql.md
+@@ -19,7 +19,7 @@ Numeric types are not interchangable; a float value (even without a fractional p
+ 
+ Keywords are reserved words with special meaning in SQL statements. They are case-insensitive, and must be quoted with `"` to be used as identifiers. The complete list is:
+ 
+-`AS`, `ASC`, `AND`, `BEGIN`, `BOOL`, `BOOLEAN`, `BY`, `COMMIT`, `CREATE`, `CROSS`, `DEFAULT`,`DELETE`, `DESC`, `DOUBLE`, `DROP`, `EXISTS`, `EXPLAIN`, `FALSE`, `FLOAT`, `FROM`, `GROUP`, `HAVING`, `IF`, `INDEX`, `INFINITY`, `INNER`, `INSERT`, `INT`, `INTEGER`, `INTO`, `IS`, `JOIN`, `KEY`, `LEFT`, `LIKE`, `LIMIT`, `NAN`, `NOT`, `NULL`, `OF`, `OFFSET`, `ON`, `ONLY`, `OR`, `ORDER`, `OUTER`, `PRIMARY`, `READ`, `REFERENCES`, `RIGHT`, `ROLLBACK`, `SELECT`, `SET`, `STRING`, `SYSTEM`, `TABLE`, `TEXT`, `TIME`, `TRANSACTION`, `TRUE`, `UNIQUE`, `UPDATE`, `VALUES`, `VARCHAR`, `WHERE`, `WRITE`
++`AS`, `ASC`, `AND`, `BEGIN`, `BOOL`, `BOOLEAN`, `BY`, `COMMIT`, `CREATE`, `CROSS`, `DEFAULT`,`DELETE`, `DESC`, `DISTINCT`, `DOUBLE`, `DROP`, `EXISTS`, `EXPLAIN`, `FALSE`, `FLOAT`, `FROM`, `GROUP`, `HAVING`, `IF`, `INDEX`, `INFINITY`, `INNER`, `INSERT`, `INT`, `INTEGER`, `INTO`, `IS`, `JOIN`, `KEY`, `LEFT`, `LIKE`, `LIMIT`, `NAN`, `NOT`, `NULL`, `OF`, `OFFSET`, `ON`, `ONLY`, `OR`, `ORDER`, `OUTER`, `PRIMARY`, `READ`, `REFERENCES`, `RIGHT`, `ROLLBACK`, `SELECT`, `SET`, `STRING`, `SYSTEM`, `TABLE`, `TEXT`, `TIME`, `TRANSACTION`, `TRUE`, `UNIQUE`, `UPDATE`, `VALUES`, `VARCHAR`, `WHERE`, `WRITE`
+ 
+ ### Identifiers
+ 
+@@ -176,6 +176,8 @@ Aggregate function aggregate an expression across all rows, optionally grouped i
+ 
+ * `SUM(expr)`: returns the sum of numerical values.
+ 
++`DISTINCT` can be given before the argument, e.g. `COUNT(DISTINCT expr)`, to aggregate only the distinct non-`NULL` values of ***`expr`*** (each value once). Values are distinct if `GROUP BY` would put them in different groups, i.e. `NULL` and `NaN` are duplicates of themselves. `COUNT(DISTINCT *)` is not supported.
++
+ ## SQL Statements
+ 
+ ### `BEGIN`
+@@ -317,7 +319,7 @@ Rolls back an active [transaction](#transactions).
+ Selects rows from a table.
+ 
+ <pre>
+-SELECT [ * | <b><i>expression</i></b> [ [ AS ] <b><i>output_name</i></b> [, ...] ] ]
++SELECT [ DISTINCT ] [ * | <b><i>expression</i></b> [ [ AS ] <b><i>output_name</i></b> [, ...] ] ]
+     [ FROM <b><i>from_item</i></b> [, ...] ]
+     [ WHERE <b><i>predicate</i></b> ]
+     [ GROUP BY <b><i>group_expr</i></b> [, ...] ]
+@@ -342,6 +344,8 @@ RIGHT [ OUTER ] JOIN
+ 
+ Fetches rows or expressions, either from table ***`table_name`*** (if given) or generated.
+ 
++* `DISTINCT`: removes duplicate result rows, keeping the first of each. Rows are duplicates if all of their values are (as for `GROUP BY`, `NULL` and `NaN` are duplicates of themselves). It applies after `HAVING` and before `ORDER BY`, `LIMIT` and `OFFSET`, and every `order_expr` must then appear in the select list: it must be identical to a select expression, the name of a result column, a constant, or an operator or non-aggregate function of these.
++
+ * ***`expression`***: [expression](#expressions) to fetch (can be a simple column name).
+ 
+ * ***`output_name`***: output column [identifier](#identifier), defaults to column name (if single column) otherwise nothing (displayed as `?`).
+diff --git a/src/sql/execution/aggregator.rs b/src/sql/execution/aggregator.rs
+index d3640e6..1ac0ae3 100644
+--- a/src/sql/execution/aggregator.rs
++++ b/src/sql/execution/aggregator.rs
+@@ -1,4 +1,4 @@
+-use std::collections::BTreeMap;
++use std::collections::{BTreeMap, BTreeSet};
+ 
+ use itertools::Itertools as _;
+ 
+@@ -88,6 +88,9 @@ enum Accumulator {
+     Max(Option<Value>),
+     Min(Option<Value>),
+     Sum(Option<Value>),
++    /// A DISTINCT aggregate: accumulates each distinct non-NULL value once.
++    /// Values are distinct as GROUP BY buckets are (i.e. by Ord).
++    Distinct { seen: BTreeSet<Value>, accumulator: Box<Accumulator> },
+ }
+ 
+ impl Accumulator {
+@@ -99,6 +102,10 @@ impl Accumulator {
+             Aggregate::Max(_) => Self::Max(None),
+             Aggregate::Min(_) => Self::Min(None),
+             Aggregate::Sum(_) => Self::Sum(None),
++            Aggregate::Distinct(aggregate) => Self::Distinct {
++                seen: BTreeSet::new(),
++                accumulator: Box::new(Self::new(aggregate)),
++            },
+         }
+     }
+ 
+@@ -109,6 +116,12 @@ impl Accumulator {
+             return Ok(());
+         }
+         match self {
++            Self::Distinct { seen, accumulator } => {
++                if !seen.contains(&value) {
++                    seen.insert(value.clone());
++                    accumulator.add(value)?;
++                }
++            }
+             Self::Average { sum, count } => (*sum, *count) = (sum.checked_add(&value)?, *count + 1),
+             Self::Count(count) => *count += 1,
+             Self::Max(max @ None) => *max = Some(value),
+@@ -131,6 +144,7 @@ impl Accumulator {
+             Self::Count(count) => count.into(),
+             Self::Max(Some(value)) | Self::Min(Some(value)) | Self::Sum(Some(value)) => value,
+             Self::Max(None) | Self::Min(None) | Self::Sum(None) => Value::Null,
++            Self::Distinct { accumulator, .. } => accumulator.value()?,
+         })
+     }
+ }
+diff --git a/src/sql/execution/executor.rs b/src/sql/execution/executor.rs
+index 995f769..44ea801 100644
+--- a/src/sql/execution/executor.rs
++++ b/src/sql/execution/executor.rs
+@@ -1,5 +1,5 @@
+ use std::cmp::Ordering;
+-use std::collections::{BTreeMap, HashMap};
++use std::collections::{BTreeMap, BTreeSet, HashMap};
+ 
+ use itertools::{Itertools as _, izip};
+ 
+@@ -111,6 +111,21 @@ impl<'a, T: Transaction> Executor<'a, T> {
+                 aggregator.into_rows()
+             }
+ 
++            // SELECT DISTINCT: emits rows that aren't duplicates of an earlier
++            // row. Uses Ord equality, like GROUP BY buckets.
++            Node::Distinct { source } => {
++                let source = self.execute_node(*source)?;
++                let mut seen = BTreeSet::new();
++                Box::new(source.filter_map(move |result| match result {
++                    Ok(row) if seen.contains(&row) => None,
++                    Ok(row) => {
++                        seen.insert(row.clone());
++                        Some(Ok(row))
++                    }
++                    Err(err) => Some(Err(err)),
++                }))
++            }
++
+             // WHERE and similar filtering.
+             Node::Filter { source, predicate } => {
+                 let source = self.execute_node(*source)?;
+diff --git a/src/sql/json.rs b/src/sql/json.rs
+index b2d7560..f6a3163 100644
+--- a/src/sql/json.rs
++++ b/src/sql/json.rs
+@@ -138,6 +138,7 @@ pub fn node(node: &Node) -> Json {
+             ("aggregates", Json::array(aggregates.iter().map(|agg| aggregate(agg, source)))),
+             input("source", source),
+         ]),
++        Node::Distinct { source } => Json::object([name("distinct"), input("source", source)]),
+         Node::Filter { source, predicate } => Json::object([
+             name("filter"),
+             ("predicate", expression(predicate, source)),
+@@ -283,14 +284,9 @@ pub fn expression(expr: &Expression, node: &Node) -> Json {
+ 
+ /// Encodes an aggregate function call, like a function call expression.
+ fn aggregate(aggregate: &Aggregate, node: &Node) -> Json {
+-    let op = match aggregate {
+-        Aggregate::Average(_) => "avg(_)",
+-        Aggregate::Count(_) => "count(_)",
+-        Aggregate::Max(_) => "max(_)",
+-        Aggregate::Min(_) => "min(_)",
+-        Aggregate::Sum(_) => "sum(_)",
+-    };
+-    operator(op, std::iter::once(aggregate.expr()), node)
++    let distinct = if aggregate.is_distinct() { "distinct " } else { "" };
++    let op = format!("{}({distinct}_)", aggregate.name());
++    operator(&op, std::iter::once(aggregate.expr()), node)
+ }
+ 
+ /// Encodes an operator expression with the given operands.
+diff --git a/src/sql/parser/ast.rs b/src/sql/parser/ast.rs
+index 1f8453a..edce527 100644
+--- a/src/sql/parser/ast.rs
++++ b/src/sql/parser/ast.rs
+@@ -63,6 +63,8 @@ pub enum Statement {
+     },
+     /// SELECT: selects rows, possibly from a table.
+     Select {
++        /// DISTINCT: if true, duplicate result rows are removed.
++        distinct: bool,
+         /// Expressions to select, with an optional column alias.
+         select: Vec<(Expression, Option<String>)>,
+         /// FROM: tables to select from.
+@@ -137,18 +139,27 @@ impl Statement {
+                 set: set.into_iter().map(|(column, value)| (column, opt(value))).collect(),
+                 r#where: opt(r#where),
+             },
+-            Self::Select { select, from, r#where, group_by, having, order_by, offset, limit } => {
+-                Self::Select {
+-                    select: select.into_iter().map(|(e, alias)| (expr(e), alias)).collect(),
+-                    from: from.into_iter().map(From::desugar).collect(),
+-                    r#where: opt(r#where),
+-                    group_by: group_by.into_iter().map(expr).collect(),
+-                    having: opt(having),
+-                    order_by: order_by.into_iter().map(|(e, dir)| (expr(e), dir)).collect(),
+-                    offset: opt(offset),
+-                    limit: opt(limit),
+-                }
+-            }
++            Self::Select {
++                distinct,
++                select,
++                from,
++                r#where,
++                group_by,
++                having,
++                order_by,
++                offset,
++                limit,
++            } => Self::Select {
++                distinct,
++                select: select.into_iter().map(|(e, alias)| (expr(e), alias)).collect(),
++                from: from.into_iter().map(From::desugar).collect(),
++                r#where: opt(r#where),
++                group_by: group_by.into_iter().map(expr).collect(),
++                having: opt(having),
++                order_by: order_by.into_iter().map(|(e, dir)| (expr(e), dir)).collect(),
++                offset: opt(offset),
++                limit: opt(limit),
++            },
+             statement @ (Self::Begin { .. }
+             | Self::Commit
+             | Self::Rollback
+@@ -178,7 +189,7 @@ pub enum ImportFormat {
+ }
+ 
+ /// A FROM item.
+-#[derive(Debug)]
++#[derive(Clone, Debug)]
+ pub enum From {
+     /// A table.
+     Table {
+@@ -229,7 +240,7 @@ pub struct Column {
+ }
+ 
+ /// JOIN types.
+-#[derive(Debug, PartialEq)]
++#[derive(Clone, Debug, PartialEq)]
+ pub enum JoinType {
+     Cross,
+     Inner,
+@@ -249,7 +260,7 @@ impl JoinType {
+ }
+ 
+ /// ORDER BY direction.
+-#[derive(Debug, Default)]
++#[derive(Clone, Copy, Debug, Default)]
+ pub enum Direction {
+     #[default]
+     Ascending,
+@@ -265,8 +276,9 @@ pub enum Expression {
+     Column(Option<String>, String),
+     /// A literal value.
+     Literal(Literal),
+-    /// A function call (name and parameters).
+-    Function(String, Vec<Expression>),
++    /// A function call (name, parameters, and whether DISTINCT was given
++    /// before the parameters, e.g. COUNT(DISTINCT x)).
++    Function(String, Vec<Expression>, bool),
+     /// An operator.
+     Operator(Operator),
+ }
+@@ -382,12 +394,47 @@ impl Expression {
+                 | Not(expr) => expr.walk(visitor),
+             },
+ 
+-            Self::Function(_, exprs) => exprs.iter().any(|expr| expr.walk(visitor)),
++            Self::Function(_, exprs, _) => exprs.iter().any(|expr| expr.walk(visitor)),
+ 
+             Self::All | Self::Column(_, _) | Self::Literal(_) => true,
+         }
+     }
+ 
++    /// Returns the direct child expressions of the expression (operator
++    /// operands and function arguments), in order.
++    pub fn children(&self) -> Vec<&Expression> {
++        use Operator::*;
++
++        match self {
++            Self::Operator(op) => match op {
++                Add(lhs, rhs)
++                | And(lhs, rhs)
++                | Divide(lhs, rhs)
++                | Equal(lhs, rhs)
++                | Exponentiate(lhs, rhs)
++                | GreaterThan(lhs, rhs)
++                | GreaterThanOrEqual(lhs, rhs)
++                | LessThan(lhs, rhs)
++                | LessThanOrEqual(lhs, rhs)
++                | Like(lhs, rhs)
++                | Multiply(lhs, rhs)
++                | NotEqual(lhs, rhs)
++                | Or(lhs, rhs)
++                | Remainder(lhs, rhs)
++                | Subtract(lhs, rhs) => vec![lhs, rhs],
++
++                Factorial(expr)
++                | Identity(expr)
++                | Is(expr, _)
++                | IsNot(expr, _)
++                | Negate(expr)
++                | Not(expr) => vec![expr],
++            },
++            Self::Function(_, args, _) => args.iter().collect(),
++            Self::All | Self::Column(_, _) | Self::Literal(_) => Vec::new(),
++        }
++    }
++
+     /// Walks the expression tree depth-first while calling a closure until it
+     /// returns true. This is the inverse of walk().
+     pub fn contains(&self, visitor: &impl Fn(&Expression) -> bool) -> bool {
+@@ -432,7 +479,9 @@ impl Expression {
+                 | Not(expr) => expr.collect(visitor, exprs),
+             },
+ 
+-            Self::Function(_, args) => args.iter().for_each(|arg| arg.collect(visitor, exprs)),
++            Self::Function(_, args, _) => {
++                args.iter().for_each(|arg| arg.collect(visitor, exprs))
++            }
+ 
+             Self::All | Self::Column(_, _) | Self::Literal(_) => {}
+         }
+@@ -471,9 +520,11 @@ impl Expression {
+ 
+                 Like(lhs, rhs) => Like(xform(lhs), xform(rhs)),
+             }),
+-            Self::Function(name, args) => {
+-                Self::Function(name, args.into_iter().map(|arg| arg.transform(f)).collect())
+-            }
++            Self::Function(name, args, distinct) => Self::Function(
++                name,
++                args.into_iter().map(|arg| arg.transform(f)).collect(),
++                distinct,
++            ),
+             expr @ (Self::All | Self::Column(_, _) | Self::Literal(_)) => expr,
+         };
+         f(expr)
+diff --git a/src/sql/parser/digest.rs b/src/sql/parser/digest.rs
+index 9e70c61..dea18c5 100644
+--- a/src/sql/parser/digest.rs
++++ b/src/sql/parser/digest.rs
+@@ -75,8 +75,20 @@ pub fn digest(statement: &Statement) -> String {
+                 .join(", ");
+             format!("UPDATE {} SET {set}{}", format_ident(table), where_clause(r#where))
+         }
+-        Statement::Select { select, from, r#where, group_by, having, order_by, offset, limit } => {
+-            let mut digest = format!("SELECT {}", select.iter().map(select_item).join(", "));
++        Statement::Select {
++            distinct,
++            select,
++            from,
++            r#where,
++            group_by,
++            having,
++            order_by,
++            offset,
++            limit,
++        } => {
++            let distinct = if *distinct { "DISTINCT " } else { "" };
++            let mut digest =
++                format!("SELECT {distinct}{}", select.iter().map(select_item).join(", "));
+             if !from.is_empty() {
+                 digest += &format!(" FROM {}", from.iter().map(from_item).join(", "));
+             }
+@@ -214,8 +226,9 @@ fn expression(expr: &Expression) -> String {
+         }
+         Expression::Column(None, column) => return format_ident(column),
+         Expression::Literal(_) => return "?".to_string(),
+-        Expression::Function(name, args) => {
+-            return format!("{}({})", format_ident(name), expressions(args));
++        Expression::Function(name, args, distinct) => {
++            let distinct = if *distinct { "DISTINCT " } else { "" };
++            return format!("{}({distinct}{})", format_ident(name), expressions(args));
+         }
+         Expression::Operator(op) => op,
+     };
+@@ -290,7 +303,7 @@ fn precedence(expr: &Expression) -> u8 {
+         Expression::All
+         | Expression::Column(_, _)
+         | Expression::Literal(_)
+-        | Expression::Function(_, _) => 11,
++        | Expression::Function(_, _, _) => 11,
+         Expression::Operator(op) => match op {
+             Or(_, _) => 1,
+             And(_, _) => 2,
+@@ -324,6 +337,8 @@ mod tests {
+         => "SELECT * FROM a RIGHT JOIN b ON a.x = b.y CROSS JOIN c, d"; "right and cross joins")]
+     #[test_case("SELECT COUNT(*), Sum(n) FROM t GROUP BY n % 2 HAVING count(*) > 1"
+         => "SELECT count(*), sum(n) FROM t GROUP BY n % ? HAVING count(*) > ?"; "aggregates")]
++    #[test_case("select distinct a, Count(distinct (b)) from t order by a"
++        => "SELECT DISTINCT a, count(DISTINCT b) FROM t ORDER BY a"; "distinct")]
+     #[test_case("insert into T values (1, 'x', 15), (2, NULL, -1)" => "INSERT INTO t VALUES (?, ?, ?), (?, ?, -?)"; "insert")]
+     #[test_case("INSERT INTO t (a, \"B\", \"c d\") VALUES (TRUE)" => "INSERT INTO t (a, B, \"c d\") VALUES (?)"; "insert columns")]
+     #[test_case("update t set v = default, n = n + 1 where id = 3" => "UPDATE t SET n = n + ?, v = DEFAULT WHERE id = ?"; "update")]
+diff --git a/src/sql/parser/lexer.rs b/src/sql/parser/lexer.rs
+index 7c89259..e8d7b50 100644
+--- a/src/sql/parser/lexer.rs
++++ b/src/sql/parser/lexer.rs
+@@ -101,6 +101,7 @@ pub enum Keyword {
+     Default,
+     Delete,
+     Desc,
++    Distinct,
+     Double,
+     Drop,
+     Exists,
+@@ -187,6 +188,7 @@ impl TryFrom<&str> for Keyword {
+             "default" => Self::Default,
+             "delete" => Self::Delete,
+             "desc" => Self::Desc,
++            "distinct" => Self::Distinct,
+             "double" => Self::Double,
+             "drop" => Self::Drop,
+             "exists" => Self::Exists,
+@@ -271,6 +273,7 @@ impl Display for Keyword {
+             Self::Default => "DEFAULT",
+             Self::Delete => "DELETE",
+             Self::Desc => "DESC",
++            Self::Distinct => "DISTINCT",
+             Self::Double => "DOUBLE",
+             Self::Drop => "DROP",
+             Self::Exists => "EXISTS",
+diff --git a/src/sql/parser/parser.rs b/src/sql/parser/parser.rs
+index 8bded4a..0438172 100644
+--- a/src/sql/parser/parser.rs
++++ b/src/sql/parser/parser.rs
+@@ -342,8 +342,10 @@ impl Parser<'_> {
+ 
+     /// Parses a SELECT statement.
+     fn parse_select(&mut self) -> Result<ast::Statement> {
++        let (distinct, select) = self.parse_select_clause()?;
+         Ok(ast::Statement::Select {
+-            select: self.parse_select_clause()?,
++            distinct,
++            select,
+             from: self.parse_from_clause()?,
+             r#where: self.parse_where_clause()?,
+             group_by: self.parse_group_by_clause()?,
+@@ -410,11 +412,14 @@ impl Parser<'_> {
+         Ok(ast::Statement::Import { table, format, lines })
+     }
+ 
+-    /// Parses a SELECT clause, if present.
+-    fn parse_select_clause(&mut self) -> Result<Vec<(ast::Expression, Option<String>)>> {
++    /// Parses a SELECT clause, if present, returning whether DISTINCT was given
++    /// and the select expressions.
++    #[allow(clippy::type_complexity)]
++    fn parse_select_clause(&mut self) -> Result<(bool, Vec<(ast::Expression, Option<String>)>)> {
+         if !self.next_is(Keyword::Select.into()) {
+-            return Ok(Vec::new());
++            return Ok((false, Vec::new()));
+         }
++        let distinct = self.next_is(Keyword::Distinct.into());
+         let mut select = Vec::new();
+         loop {
+             let expr = self.parse_expression()?;
+@@ -430,7 +435,7 @@ impl Parser<'_> {
+                 break;
+             }
+         }
+-        Ok(select)
++        Ok((distinct, select))
+     }
+ 
+     /// Parses a FROM clause, if present.
+@@ -736,15 +741,21 @@ impl Parser<'_> {
+             Token::Keyword(Keyword::Null) => ast::Literal::Null.into(),
+ 
+             // Function call.
++            // DISTINCT may be given before the arguments, e.g. COUNT(DISTINCT x),
++            // and must be followed by an argument.
+             Token::Ident(name) if self.next_is(Token::OpenParen) => {
++                let distinct = self.next_is(Keyword::Distinct.into());
+                 let mut args = Vec::new();
++                if distinct {
++                    args.push(self.parse_expression()?);
++                }
+                 while !self.next_is(Token::CloseParen) {
+                     if !args.is_empty() {
+                         self.expect(Token::Comma)?;
+                     }
+                     args.push(self.parse_expression()?);
+                 }
+-                ast::Expression::Function(name, args)
++                ast::Expression::Function(name, args, distinct)
+             }
+ 
+             // Column name, either qualified as table.column or unqualified.
+diff --git a/src/sql/planner/optimizer.rs b/src/sql/planner/optimizer.rs
+index 23d2288..75e3344 100644
+--- a/src/sql/planner/optimizer.rs
++++ b/src/sql/planner/optimizer.rs
+@@ -412,7 +412,8 @@ impl ShortCircuit {
+             //
+             // NB: does not short-circuit aggregation, since an aggregation over 0
+             // rows should produce a result.
+-            Node::Filter { source, .. }
++            Node::Distinct { source }
++            | Node::Filter { source, .. }
+             | Node::HashJoin { left: source, .. }
+             | Node::HashJoin { right: source, .. }
+             | Node::NestedLoopJoin { left: source, .. }
+diff --git a/src/sql/planner/plan.rs b/src/sql/planner/plan.rs
+index cc73f1f..eacbec0 100644
+--- a/src/sql/planner/plan.rs
++++ b/src/sql/planner/plan.rs
+@@ -111,6 +111,12 @@ pub enum Node {
+     /// aggregate columns, in the given order.
+     Aggregate { source: Box<Node>, group_by: Vec<Expression>, aggregates: Vec<Aggregate> },
+ 
++    /// Removes duplicate rows (SELECT DISTINCT): emits each source row unless
++    /// it is a duplicate of an earlier row, preserving the row order. Values
++    /// are duplicates when GROUP BY would put them in the same group, i.e.
++    /// NULL is a duplicate of NULL and NaN of NaN.
++    Distinct { source: Box<Node> },
++
+     /// Filters source rows, by discarding rows for which the predicate
+     /// evaluates to false.
+     Filter { source: Box<Node>, predicate: Expression },
+@@ -200,7 +206,8 @@ impl Node {
+             Self::Values { rows } => rows.first().map(|row| row.len()).unwrap_or(0),
+ 
+             // Simple nodes just pass through the source columns.
+-            Self::Filter { source, .. }
++            Self::Distinct { source }
++            | Self::Filter { source, .. }
+             | Self::Limit { source, .. }
+             | Self::Offset { source, .. }
+             | Self::Order { source, .. } => source.columns(),
+@@ -253,7 +260,8 @@ impl Node {
+             }
+ 
+             // Simple nodes just dispatch to the source.
+-            Self::Filter { source, .. }
++            Self::Distinct { source }
++            | Self::Filter { source, .. }
+             | Self::Limit { source, .. }
+             | Self::Offset { source, .. }
+             | Self::Order { source, .. } => source.column_label(index),
+@@ -284,6 +292,7 @@ impl Node {
+             Self::Aggregate { source, group_by, aggregates } => {
+                 Self::Aggregate { source: xform(source)?, group_by, aggregates }
+             }
++            Self::Distinct { source } => Self::Distinct { source: xform(source)? },
+             Self::Filter { source, predicate } => {
+                 Self::Filter { source: xform(source)?, predicate }
+             }
+@@ -358,6 +367,7 @@ impl Node {
+             }
+ 
+             Self::Aggregate { .. }
++            | Self::Distinct { .. }
+             | Self::HashJoin { .. }
+             | Self::IndexLookup { .. }
+             | Self::KeyLookup { .. }
+@@ -379,19 +389,34 @@ pub enum Aggregate {
+     Max(Expression),
+     Min(Expression),
+     Sum(Expression),
++    /// A DISTINCT aggregate, e.g. COUNT(DISTINCT x): the inner aggregate
++    /// computed over the distinct non-NULL values only. Never nested.
++    Distinct(Box<Aggregate>),
+ }
+ 
+ impl Aggregate {
+     fn format(&self, node: &Node) -> String {
++        let distinct = if self.is_distinct() { "distinct " } else { "" };
++        format!("{}({distinct}{})", self.name(), self.expr().display(node))
++    }
++
++    /// Returns the aggregate function name, as displayed in plans.
++    pub fn name(&self) -> &'static str {
+         match self {
+-            Self::Average(expr) => format!("avg({})", expr.display(node)),
+-            Self::Count(expr) => format!("count({})", expr.display(node)),
+-            Self::Max(expr) => format!("max({})", expr.display(node)),
+-            Self::Min(expr) => format!("min({})", expr.display(node)),
+-            Self::Sum(expr) => format!("sum({})", expr.display(node)),
++            Self::Average(_) => "avg",
++            Self::Count(_) => "count",
++            Self::Max(_) => "max",
++            Self::Min(_) => "min",
++            Self::Sum(_) => "sum",
++            Self::Distinct(aggregate) => aggregate.name(),
+         }
+     }
+ 
++    /// Returns true if this is a DISTINCT aggregate.
++    pub fn is_distinct(&self) -> bool {
++        matches!(self, Self::Distinct(_))
++    }
++
+     /// Returns the inner expression.
+     pub fn expr(&self) -> &Expression {
+         match self {
+@@ -400,6 +425,7 @@ impl Aggregate {
+             | Self::Max(expr)
+             | Self::Min(expr)
+             | Self::Sum(expr) => expr,
++            Self::Distinct(aggregate) => aggregate.expr(),
+         }
+     }
+ }
+@@ -504,6 +530,11 @@ impl Node {
+                 source.format(f, &prefix, false, true)?;
+             }
+ 
++            Self::Distinct { source } => {
++                write!(f, "Distinct")?;
++                source.format(f, &prefix, false, true)?;
++            }
++
+             Self::Filter { source, predicate } => {
+                 write!(f, "Filter: {}", predicate.display(source))?;
+                 source.format(f, &prefix, false, true)?;
+diff --git a/src/sql/planner/planner.rs b/src/sql/planner/planner.rs
+index 580fd7f..87e3129 100644
+--- a/src/sql/planner/planner.rs
++++ b/src/sql/planner/planner.rs
+@@ -9,6 +9,9 @@ use crate::sql::engine::Catalog;
+ use crate::sql::parser::ast;
+ use crate::sql::types::{Column, Expression, Label, Table, Value};
+ 
++/// The names of the aggregate functions.
++const AGGREGATE_FUNCTIONS: [&str; 5] = ["avg", "count", "max", "min", "sum"];
++
+ /// The planner builds an execution plan from a parsed Abstract Syntax Tree,
+ /// using the catalog for schema information.
+ ///
+@@ -38,9 +41,19 @@ impl<'a, C: Catalog> Planner<'a, C> {
+             Delete { table, r#where } => self.build_delete(table, r#where),
+             Insert { table, columns, values } => self.build_insert(table, columns, values),
+             Update { table, set, r#where } => self.build_update(table, set, r#where),
+-            Select { select, from, r#where, group_by, having, order_by, offset, limit } => {
+-                self.build_select(select, from, r#where, group_by, having, order_by, offset, limit)
+-            }
++            Select {
++                distinct,
++                select,
++                from,
++                r#where,
++                group_by,
++                having,
++                order_by,
++                offset,
++                limit,
++            } => self.build_select(
++                distinct, select, from, r#where, group_by, having, order_by, offset, limit,
++            ),
+ 
+             // Transaction, explain, and the statements that aren't planned
+             // (statistics, export, and import) are handled by Session.
+@@ -168,6 +181,7 @@ impl<'a, C: Catalog> Planner<'a, C> {
+     #[allow(clippy::too_many_arguments)]
+     fn build_select(
+         &self,
++        distinct: bool,
+         mut select: Vec<(ast::Expression, Option<String>)>,
+         from: Vec<ast::From>,
+         r#where: Option<ast::Expression>,
+@@ -177,6 +191,24 @@ impl<'a, C: Catalog> Planner<'a, C> {
+         offset: Option<ast::Expression>,
+         limit: Option<ast::Expression>,
+     ) -> Result<Plan> {
++        // For SELECT DISTINCT, ORDER BY is restricted to the select list (see
++        // build_distinct_order_by). This is only checked if the statement has
++        // no other error, so first build it without DISTINCT to surface any
++        // errors exactly as they would be reported without DISTINCT.
++        if distinct && !order_by.is_empty() {
++            self.build_select(
++                false,
++                select.clone(),
++                from.clone(),
++                r#where.clone(),
++                group_by.clone(),
++                having.clone(),
++                order_by.clone(),
++                offset.clone(),
++                limit.clone(),
++            )?;
++        }
++
+         let mut scope = Scope::new();
+ 
+         // Build FROM clause.
+@@ -221,6 +253,12 @@ impl<'a, C: Catalog> Planner<'a, C> {
+             node = self.build_aggregate(node, group_by, aggregates, &mut scope)?;
+         }
+ 
++        // Retain the select list expressions for a SELECT DISTINCT ORDER BY.
++        let select_exprs = match distinct {
++            true => select.iter().map(|(expr, _)| expr.clone()).collect(),
++            false => Vec::new(),
++        };
++
+         // Build SELECT clause. We can omit this for a trivial SELECT *.
+         if select.as_slice() != [(ast::Expression::All, None)] {
+             // Prepare the post-projection scope.
+@@ -235,7 +273,11 @@ impl<'a, C: Catalog> Planner<'a, C> {
+             }
+ 
+             // Add hidden columns for HAVING and ORDER BY columns not in SELECT.
+-            let hidden = self.build_select_hidden(&having, &order_by, &scope, &mut child_scope);
++            // With DISTINCT, ORDER BY can only use the select list, so only
++            // HAVING may need hidden columns.
++            let hidden_order_by = if distinct { &[][..] } else { order_by.as_slice() };
++            let hidden =
++                self.build_select_hidden(&having, hidden_order_by, &scope, &mut child_scope);
+             aliases.extend(std::iter::repeat_n(Label::None, hidden.len()));
+             expressions.extend(hidden);
+ 
+@@ -252,6 +294,16 @@ impl<'a, C: Catalog> Planner<'a, C> {
+             node = Node::Filter { source: Box::new(node), predicate };
+         }
+ 
++        // Build SELECT DISTINCT. Duplicates are removed from the select list
++        // columns only, so drop any hidden (HAVING) columns first.
++        if distinct {
++            if let Some(targets) = scope.remap_hidden() {
++                node = Node::Remap { source: Box::new(node), targets }
++            }
++            node = Node::Distinct { source: Box::new(node) };
++            Self::build_distinct_order_by(&select_exprs, &order_by, &mut scope)?;
++        }
++
+         // Build ORDER BY clause.
+         if !order_by.is_empty() {
+             let key = order_by
+@@ -397,9 +449,73 @@ impl<'a, C: Catalog> Planner<'a, C> {
+         Ok(Node::Aggregate { source: Box::new(source), group_by, aggregates })
+     }
+ 
++    /// Prepares the ORDER BY clause of a SELECT DISTINCT query, whose rows may
++    /// each stand for several original rows. ORDER BY can therefore only use
++    /// the result columns. An ORDER BY expression is allowed if it is:
++    ///
++    /// 1. identical to an expression of the select list;
++    /// 2. the name of a (visible) result column;
++    /// 3. a constant;
++    /// 4. an operator or non-aggregate function whose operands are allowed.
++    ///
++    /// Allowed expressions are evaluated as usual against the result columns,
++    /// except for parts that only rule 1 allows: these stand for the identical
++    /// select list column, and are added to the scope as such for lookups.
++    /// The scope must only contain the result columns (no hidden columns).
++    fn build_distinct_order_by(
++        select: &[ast::Expression],
++        order_by: &[(ast::Expression, ast::Direction)],
++        scope: &mut Scope,
++    ) -> Result<()> {
++        fn allowed(
++            expr: &ast::Expression,
++            select: &[ast::Expression],
++            scope: &Scope,
++            substitutions: &mut Vec<(ast::Expression, usize)>,
++        ) -> bool {
++            use ast::Expression::*;
++
++            // Rules 2-4: result column names, constants, and operators or
++            // non-aggregate functions of allowed operands.
++            let allowed = match expr {
++                Column(table, column) => scope.has_column(table.as_deref(), column),
++                Literal(_) => true,
++                Operator(_) => {
++                    expr.children().into_iter().all(|e| allowed(e, select, scope, substitutions))
++                }
++                Function(name, _, _) if !AGGREGATE_FUNCTIONS.contains(&name.as_str()) => {
++                    expr.children().into_iter().all(|e| allowed(e, select, scope, substitutions))
++                }
++                Function(..) | All => false,
++            };
++            if allowed {
++                return true;
++            }
++            // Rule 1.
++            if let Some(index) = select.iter().position(|e| e == expr) {
++                substitutions.push((expr.clone(), index));
++                return true;
++            }
++            false
++        }
++
++        let mut substitutions = Vec::new();
++        for (expr, _) in order_by {
++            if !allowed(expr, select, scope, &mut substitutions) {
++                return errinput!(
++                    "for SELECT DISTINCT, ORDER BY expressions must appear in select list"
++                );
++            }
++        }
++        for (expr, index) in substitutions {
++            scope.aggregates.entry(expr).or_insert(index);
++        }
++        Ok(())
++    }
++
+     /// Builds an aggregate function from an AST expression.
+     fn build_aggregate_function(expr: ast::Expression, scope: &Scope) -> Result<Aggregate> {
+-        let ast::Expression::Function(name, mut args) = expr else {
++        let ast::Expression::Function(name, mut args, distinct) = expr else {
+             panic!("aggregate expression must be function");
+         };
+         if args.len() != 1 {
+@@ -409,24 +525,32 @@ impl<'a, C: Catalog> Planner<'a, C> {
+             return errinput!("aggregate functions can't be nested");
+         }
+         // Special-case COUNT(*) since expressions don't support tuples.
++        // COUNT(DISTINCT *) is not supported.
+         let expr = match (name.as_str(), args.remove(0)) {
+-            ("count", ast::Expression::All) => Expression::Constant(Value::Boolean(true)),
++            ("count", ast::Expression::All) if !distinct => {
++                Expression::Constant(Value::Boolean(true))
++            }
+             (_, arg) => Self::build_expression(arg, scope)?,
+         };
+-        Ok(match name.as_str() {
++        let aggregate = match name.as_str() {
+             "avg" => Aggregate::Average(expr),
+             "count" => Aggregate::Count(expr),
+             "min" => Aggregate::Min(expr),
+             "max" => Aggregate::Max(expr),
+             "sum" => Aggregate::Sum(expr),
+             name => return errinput!("unknown aggregate function {name}"),
++        };
++        Ok(match distinct {
++            true => Aggregate::Distinct(Box::new(aggregate)),
++            false => aggregate,
+         })
+     }
+ 
+-    /// Checks whether a given AST expression is an aggregate function.
++    /// Checks whether a given AST expression is an aggregate function
++    /// (including DISTINCT aggregates).
+     fn is_aggregate_function(expr: &ast::Expression) -> bool {
+-        if let ast::Expression::Function(name, _) = expr {
+-            return ["avg", "count", "max", "min", "sum"].contains(&name.as_str());
++        if let ast::Expression::Function(name, _, _) = expr {
++            return AGGREGATE_FUNCTIONS.contains(&name.as_str());
+         }
+         false
+     }
+@@ -531,7 +655,13 @@ impl<'a, C: Catalog> Planner<'a, C> {
+             ast::Expression::Column(table, name) => {
+                 Column(scope.lookup_column(table.as_deref(), &name)?)
+             }
+-            ast::Expression::Function(name, mut args) => match (name.as_str(), args.len()) {
++            // DISTINCT is only valid for aggregate functions. Aggregate
++            // functions where they aren't allowed are unknown functions, as
++            // without DISTINCT.
++            ast::Expression::Function(ref name, _, true) if !Self::is_aggregate_function(&expr) => {
++                return errinput!("DISTINCT specified, but {name} is not an aggregate function");
++            }
++            ast::Expression::Function(name, mut args, _) => match (name.as_str(), args.len()) {
+                 // NB: aggregate functions are processed above.
+                 ("sqrt", 1) => SquareRoot(build(Box::new(args.remove(0)))?),
+                 (name, n) => return errinput!("unknown function {name} with {n} arguments"),
+@@ -673,6 +803,15 @@ impl Scope {
+         index
+     }
+ 
++    /// Returns true if the scope has a column with the given name (possibly
++    /// several, i.e. ambiguous).
++    fn has_column(&self, table: Option<&str>, name: &str) -> bool {
++        match table {
++            Some(table) => self.qualified.contains_key(&(table.to_string(), name.to_string())),
++            None => self.unqualified.contains_key(name),
++        }
++    }
++
+     /// Looks up a column index by name, if possible.
+     fn lookup_column(&self, table: Option<&str>, name: &str) -> Result<usize> {
+         let fmtname = || table.map(|table| format!("{table}.{name}")).unwrap_or(name.to_string());
+diff --git a/src/sql/testscripts/task/distinct_edge b/src/sql/testscripts/task/distinct_edge
+new file mode 100644
+index 0000000..21866c5
+--- /dev/null
++++ b/src/sql/testscripts/task/distinct_edge
+@@ -0,0 +1,137 @@
++# SELECT DISTINCT edge cases.
++
++> CREATE TABLE s (id INT PRIMARY KEY, cat STRING, sub STRING, qty INT)
++> INSERT INTO s VALUES (1, 'a', 'p', 3), (2, 'a', 'q', 3), (3, 'b', 'p', 5), (4, 'b', 'p', -2), (5, 'c', NULL, 5)
++> CREATE TABLE u (id INT PRIMARY KEY, s_id INT, w STRING)
++> INSERT INTO u VALUES (1, 1, 'k'), (2, 1, 'k'), (3, 3, 'm'), (4, 9, 'k')
++---
++ok
++
++# HAVING with hidden columns, and ORDER BY on the select list.
++[plan,header]> SELECT DISTINCT COUNT(*) AS n, MIN(qty) FROM s GROUP BY cat HAVING MAX(qty) > 0 ORDER BY MIN(qty) DESC, n
++[plan]> SELECT DISTINCT cat AS x FROM s GROUP BY cat ORDER BY cat DESC
++[plan]> SELECT DISTINCT cat AS x FROM s GROUP BY cat HAVING SUM(DISTINCT qty) > 3 ORDER BY x
++---
++Order: #1 desc, n asc
++└─ Distinct
++   └─ Remap: n, #1 (dropped: #2)
++      └─ Filter: #2 > 0
++         └─ Projection: #1 as n, #2, #3
++            └─ Aggregate: s.cat, count(TRUE), min(s.qty), max(s.qty)
++               └─ Scan: s
++n, 
++1, 5
++2, 3
++2, -2
++Order: x desc
++└─ Distinct
++   └─ Projection: s.cat as x
++      └─ Aggregate: s.cat
++         └─ Scan: s
++'c'
++'b'
++'a'
++Order: x asc
++└─ Distinct
++   └─ Remap: x (dropped: #1)
++      └─ Filter: #1 > 3
++         └─ Projection: s.cat as x, #1
++            └─ Aggregate: s.cat, sum(distinct s.qty)
++               └─ Scan: s
++'c'
++
++# Joins and DISTINCT *.
++[header]> SELECT DISTINCT * FROM s RIGHT JOIN u ON s.id = u.s_id ORDER BY u.w, s.cat
++> SELECT DISTINCT u.w, s.cat FROM s RIGHT JOIN u ON s.id = u.s_id ORDER BY w DESC
++> SELECT DISTINCT w FROM s, u ORDER BY u.w
++> SELECT DISTINCT * FROM s CROSS JOIN u WHERE s.id = 1 AND u.id < 3 ORDER BY w
++---
++s.id, s.cat, s.sub, s.qty, u.id, u.s_id, u.w
++NULL, NULL, NULL, NULL, 4, 9, 'k'
++1, 'a', 'p', 3, 1, 1, 'k'
++1, 'a', 'p', 3, 2, 1, 'k'
++3, 'b', 'p', 5, 3, 3, 'm'
++'m', 'b'
++'k', 'a'
++'k', NULL
++'k'
++'m'
++1, 'a', 'p', 3, 1, 1, 'k'
++1, 'a', 'p', 3, 2, 1, 'k'
++
++# Ambiguity and duplicates in the select list.
++!> SELECT DISTINCT cat, cat FROM s ORDER BY cat
++> SELECT DISTINCT cat, cat FROM s ORDER BY s.cat
++> SELECT DISTINCT cat AS a, sub AS a FROM s
++!> SELECT DISTINCT cat AS a, sub AS a FROM s ORDER BY a
++!> SELECT cat AS a, sub AS a FROM s ORDER BY a
++!> SELECT cat, cat FROM s ORDER BY cat
++---
++Error: invalid input: ambiguous column cat
++'a', 'a'
++'b', 'b'
++'c', 'c'
++'a', 'p'
++'a', 'q'
++'b', 'p'
++'c', NULL
++Error: invalid input: ambiguous column a
++Error: invalid input: ambiguous column a
++Error: invalid input: ambiguous column cat
++
++# Constants and functions in ORDER BY.
++> SELECT DISTINCT qty FROM s ORDER BY 1 - qty
++> SELECT DISTINCT qty FROM s ORDER BY 'x', qty
++> SELECT DISTINCT qty * qty AS q FROM s ORDER BY sqrt(q)
++> SELECT DISTINCT qty * qty FROM s ORDER BY sqrt(qty * qty) DESC
++!> SELECT DISTINCT qty * qty FROM s ORDER BY sqrt(qty) * sqrt(qty)
++> SELECT DISTINCT qty IS NULL, cat FROM s ORDER BY qty IS NOT NULL, cat
++---
++5
++3
++-2
++-2
++3
++5
++4
++9
++25
++25
++9
++4
++Error: invalid input: for SELECT DISTINCT, ORDER BY expressions must appear in select list
++FALSE, 'a'
++FALSE, 'b'
++FALSE, 'c'
++
++# Constant queries.
++> SELECT DISTINCT 1, 1 ORDER BY 1
++> SELECT DISTINCT 1 AS a WHERE FALSE
++> SELECT DISTINCT COUNT(*) WHERE FALSE
++[header]> SELECT DISTINCT cat AS c, COUNT(DISTINCT qty) FROM s WHERE FALSE GROUP BY cat
++---
++1, 1
++0
++c, 
++
++# DISTINCT without ORDER BY keeps first occurrence; subsequent stages.
++> SELECT DISTINCT sub FROM s OFFSET 1
++> SELECT DISTINCT sub FROM s ORDER BY sub LIMIT 1 OFFSET 2
++---
++'q'
++NULL
++'q'
++
++schema
++---
++CREATE TABLE s (
++  id INTEGER PRIMARY KEY,
++  cat STRING DEFAULT NULL,
++  sub STRING DEFAULT NULL,
++  qty INTEGER DEFAULT NULL
++)
++CREATE TABLE u (
++  id INTEGER PRIMARY KEY,
++  s_id INTEGER DEFAULT NULL,
++  w STRING DEFAULT NULL
++)
+diff --git a/src/sql/testscripts/task/distinct_spec b/src/sql/testscripts/task/distinct_spec
+new file mode 100644
+index 0000000..dbe114c
+--- /dev/null
++++ b/src/sql/testscripts/task/distinct_spec
+@@ -0,0 +1,370 @@
++# SELECT DISTINCT and DISTINCT aggregates: examples from the specification.
++
++> CREATE TABLE t (id INT PRIMARY KEY, g STRING, v INT)
++> INSERT INTO t VALUES (1, 'x', 1), (2, 'X', 2), (3, 'x', 1), (4, NULL, NULL), (5, 'y', 3), (6, NULL, NULL)
++> CREATE TABLE s (id INT PRIMARY KEY, cat STRING, sub STRING, qty INT)
++> INSERT INTO s VALUES (1, 'a', 'p', 3), (2, 'a', 'q', 3), (3, 'b', 'p', 5), (4, 'b', 'p', -2), (5, 'c', NULL, 5)
++> CREATE TABLE f (id INT PRIMARY KEY, x FLOAT, b BOOLEAN)
++> INSERT INTO f VALUES (1, NAN, TRUE), (2, NAN, FALSE), (3, 1.5, TRUE), (4, NULL, NULL), (5, INFINITY, TRUE), (6, 1.5, NULL), (7, NULL, FALSE)
++---
++ok
++
++# Order of rows, duplicates.
++[header]> SELECT DISTINCT g FROM t
++> select distinct g from t limit 2
++> SELECT DISTINCT g FROM t WHERE id > 2
++> SELECT DISTINCT g FROM t ORDER BY 1
++> SELECT DISTINCT g FROM t ORDER BY g DESC
++> SELECT DISTINCT g FROM t LIMIT 2 OFFSET 1
++> SELECT DISTINCT (g), v FROM t
++---
++t.g
++'x'
++'X'
++NULL
++'y'
++'x'
++'X'
++'x'
++NULL
++'y'
++'x'
++'X'
++NULL
++'y'
++'y'
++'x'
++'X'
++NULL
++'X'
++NULL
++'x', 1
++'X', 2
++NULL, NULL
++'y', 3
++
++# Floats, NaN, booleans.
++> SELECT DISTINCT x FROM f
++> SELECT DISTINCT b FROM f
++> SELECT DISTINCT x, b FROM f
++> SELECT COUNT(DISTINCT x), COUNT(x), COUNT(DISTINCT b), SUM(DISTINCT x) FROM f
++---
++NaN
++1.5
++NULL
++inf
++TRUE
++FALSE
++NULL
++NaN, TRUE
++NaN, FALSE
++1.5, TRUE
++NULL, NULL
++inf, TRUE
++1.5, NULL
++NULL, FALSE
++3, 5, 2, NaN
++
++# Star, constants, no FROM.
++[header]> SELECT DISTINCT * FROM t
++[header]> SELECT DISTINCT 1, 'a'
++> SELECT DISTINCT 1 FROM t
++> SELECT DISTINCT *, 1 FROM t
++---
++t.id, t.g, t.v
++1, 'x', 1
++2, 'X', 2
++3, 'x', 1
++4, NULL, NULL
++5, 'y', 3
++6, NULL, NULL
++, 
++1, 'a'
++1
++1, 'x', 1, 1
++2, 'X', 2, 1
++3, 'x', 1, 1
++4, NULL, NULL, 1
++5, 'y', 3, 1
++6, NULL, NULL, 1
++
++# Aggregates and GROUP BY.
++> SELECT DISTINCT COUNT(*) FROM t GROUP BY g
++> SELECT DISTINCT COUNT(*) FROM s GROUP BY cat HAVING MAX(qty) > 1
++> SELECT DISTINCT COUNT(*) FROM s GROUP BY cat HAVING MAX(qty) > 4
++> SELECT DISTINCT COUNT(*) FROM t
++> SELECT DISTINCT COUNT(*), g FROM t GROUP BY g ORDER BY g
++> SELECT DISTINCT v % 2 FROM t GROUP BY v % 2
++---
++2
++1
++2
++1
++2
++1
++6
++2, NULL
++1, 'X'
++2, 'x'
++1, 'y'
++NULL
++0
++1
++
++# Joins.
++> SELECT DISTINCT s.cat, t.g FROM s LEFT JOIN t ON s.qty = t.v
++> SELECT DISTINCT t.g FROM t RIGHT JOIN s ON s.qty = t.v
++---
++'a', 'y'
++'b', NULL
++'c', NULL
++'y'
++NULL
++
++# ORDER BY rules: allowed.
++> SELECT DISTINCT cat FROM s ORDER BY cat DESC
++> SELECT DISTINCT cat FROM s ORDER BY s.cat
++[header]> SELECT DISTINCT cat AS c FROM s ORDER BY cat
++> SELECT DISTINCT * FROM s AS x ORDER BY x.cat
++> SELECT DISTINCT qty AS q FROM s ORDER BY q * -1
++> SELECT DISTINCT qty % 2 FROM s ORDER BY qty % 2 DESC
++> SELECT DISTINCT qty + 1 AS x FROM s ORDER BY (qty + 1) * 2
++> SELECT DISTINCT * FROM s ORDER BY sub, id DESC
++> SELECT DISTINCT cat, COUNT(*) AS n FROM s GROUP BY cat ORDER BY COUNT(*), n, cat
++> SELECT DISTINCT cat, SUM(qty) * 2 FROM s GROUP BY cat ORDER BY SUM(qty) * 2
++> SELECT DISTINCT -qty AS qty FROM s ORDER BY -qty
++> SELECT DISTINCT -qty AS x FROM s ORDER BY -qty
++> SELECT DISTINCT qty FROM s ORDER BY sqrt(qty + 2), 1
++---
++'c'
++'b'
++'a'
++'a'
++'b'
++'c'
++c
++'a'
++'b'
++'c'
++1, 'a', 'p', 3
++2, 'a', 'q', 3
++3, 'b', 'p', 5
++4, 'b', 'p', -2
++5, 'c', NULL, 5
++5
++3
++-2
++1
++0
++-1
++4
++6
++5, 'c', NULL, 5
++4, 'b', 'p', -2
++3, 'b', 'p', 5
++1, 'a', 'p', 3
++2, 'a', 'q', 3
++'c', 1
++'a', 2
++'b', 2
++'b', 6
++'c', 10
++'a', 12
++2
++-3
++-5
++-5
++-3
++2
++-2
++3
++5
++
++# ORDER BY rules: errors.
++!> SELECT DISTINCT cat FROM s ORDER BY qty
++!> SELECT DISTINCT cat FROM s ORDER BY cat, qty + 1
++!> SELECT DISTINCT qty + 1 FROM s ORDER BY qty
++!> SELECT DISTINCT cat AS c FROM s ORDER BY sub
++!> SELECT DISTINCT cat AS c FROM s ORDER BY s.cat
++!> SELECT DISTINCT cat FROM s GROUP BY cat ORDER BY COUNT(*)
++!> SELECT DISTINCT COUNT(*) FROM s GROUP BY cat ORDER BY cat
++!> SELECT DISTINCT cat FROM s GROUP BY cat HAVING COUNT(*) > 1 ORDER BY COUNT(*)
++!> SELECT DISTINCT cat, SUM(qty) * 2 FROM s GROUP BY cat ORDER BY SUM(qty)
++!> SELECT DISTINCT cat FROM s ORDER BY nosuch
++!> SELECT DISTINCT cat FROM s ORDER BY x.cat
++!> SELECT DISTINCT cat FROM s GROUP BY cat ORDER BY qty
++!> SELECT DISTINCT cat FROM s ORDER BY cat LIMIT -1
++> SELECT cat FROM s ORDER BY qty
++---
++Error: invalid input: for SELECT DISTINCT, ORDER BY expressions must appear in select list
++Error: invalid input: for SELECT DISTINCT, ORDER BY expressions must appear in select list
++Error: invalid input: for SELECT DISTINCT, ORDER BY expressions must appear in select list
++Error: invalid input: for SELECT DISTINCT, ORDER BY expressions must appear in select list
++Error: invalid input: for SELECT DISTINCT, ORDER BY expressions must appear in select list
++Error: invalid input: for SELECT DISTINCT, ORDER BY expressions must appear in select list
++Error: invalid input: for SELECT DISTINCT, ORDER BY expressions must appear in select list
++Error: invalid input: for SELECT DISTINCT, ORDER BY expressions must appear in select list
++Error: invalid input: for SELECT DISTINCT, ORDER BY expressions must appear in select list
++Error: invalid input: unknown column nosuch
++Error: invalid input: unknown table x
++Error: invalid input: column qty must be used in an aggregate or GROUP BY expression
++Error: invalid input: invalid limit -1
++'b'
++'a'
++'a'
++'b'
++'c'
++
++# DISTINCT aggregates.
++> CREATE TABLE n (id INT PRIMARY KEY, n INT, s STRING)
++> INSERT INTO n VALUES (1, 4, 'b'), (2, 4, 'b'), (3, 2, NULL), (4, 7, NULL), (5, 2, NULL), (6, NULL, NULL)
++> SELECT AVG(DISTINCT n), AVG(n), SUM(DISTINCT n), MIN(DISTINCT n), MAX(DISTINCT n), COUNT(DISTINCT n), count( DISTINCT (n) ) FROM n
++> SELECT SUM(DISTINCT 9223372036854775807) FROM n
++> SELECT COUNT(DISTINCT 1)
++> SELECT COUNT(DISTINCT n), SUM(DISTINCT n), AVG(DISTINCT n), MAX(DISTINCT n) FROM n WHERE FALSE
++> SELECT COUNT(n), COUNT(DISTINCT n), COUNT(*) FROM n
++---
++4, 3, 13, 2, 7, 3, 3
++9223372036854775807
++1
++0, NULL, NULL, NULL
++5, 3, 6
++
++!> SELECT SUM(9223372036854775807) FROM n
++!> SELECT SUM(DISTINCT s) FROM n
++!> SELECT SUM(DISTINCT TRUE)
++!> SELECT COUNT(DISTINCT 10 / (n - 4)) FROM n
++---
++Error: invalid input: integer overflow
++Error: invalid input: can't add 0 and 'b'
++Error: invalid input: can't add 0 and TRUE
++Error: invalid input: can't divide by zero
++
++[header]> SELECT n % 2 AS p, COUNT(DISTINCT n), COUNT(n), COUNT(DISTINCT n) * 10 + COUNT(DISTINCT s) FROM n GROUP BY n % 2
++> SELECT s, COUNT(DISTINCT n) FROM n GROUP BY s HAVING COUNT(DISTINCT n) != COUNT(n) ORDER BY COUNT(DISTINCT n) DESC
++> SELECT s, SUM(n) FROM n GROUP BY s HAVING SUM(n) != SUM(DISTINCT n)
++> SELECT DISTINCT COUNT(DISTINCT n) FROM n GROUP BY s
++---
++p, , , 
++NULL, 0, 0, 0
++0, 2, 4, 21
++1, 1, 1, 10
++NULL, 2
++'b', 1
++NULL, 11
++'b', 8
++2
++1
++
++# Errors.
++!> SELECT COUNT(DISTINCT) FROM n
++!> SELECT COUNT(DISTINCT n, id) FROM n
++!> SELECT COUNT(DISTINCT *) FROM n
++!> SELECT SQRT(DISTINCT id) FROM n
++!> SELECT foo(DISTINCT 1, 2)
++!> SELECT foo(DISTINCT 1) FROM nosuch
++!> SELECT id FROM n WHERE COUNT(DISTINCT n) > 1
++!> SELECT COUNT(*) FROM n GROUP BY MAX(DISTINCT id)
++!> SELECT MAX(DISTINCT COUNT(n)) FROM n
++!> SELECT SUM(COUNT(DISTINCT n)) FROM n
++!> SELECT s, COUNT(DISTINCT n) FROM n
++---
++Error: invalid input: expected expression atom, found )
++Error: invalid input: count takes 1 argument
++Error: invalid input: unsupported use of *
++Error: invalid input: DISTINCT specified, but sqrt is not an aggregate function
++Error: invalid input: DISTINCT specified, but foo is not an aggregate function
++Error: invalid input: table nosuch does not exist
++Error: invalid input: unknown function count with 1 arguments
++Error: invalid input: unknown function max with 1 arguments
++Error: invalid input: aggregate functions can't be nested
++Error: invalid input: aggregate functions can't be nested
++Error: invalid input: column s must be used in an aggregate or GROUP BY expression
++
++# Syntax errors.
++!> SELECT DISTINCT
++!> SELECT DISTINCT FROM t
++!> SELECT DISTINCT DISTINCT id FROM t
++!> SELECT id, DISTINCT g FROM t
++!> SELECT COUNT(DISTINCT DISTINCT g) FROM t
++!> SELECT COUNT(g DISTINCT) FROM t
++---
++Error: invalid input: unexpected end of input
++Error: invalid input: expected expression atom, found FROM
++Error: invalid input: expected expression atom, found DISTINCT
++Error: invalid input: expected expression atom, found DISTINCT
++Error: invalid input: expected expression atom, found DISTINCT
++Error: invalid input: expected token ,, found DISTINCT
++
++# Reserved word.
++!> CREATE TABLE distinct (id INT PRIMARY KEY)
++!> SELECT g AS distinct FROM t
++> CREATE TABLE "distinct" (id INT PRIMARY KEY, "distinct" STRING)
++> INSERT INTO "distinct" VALUES (1, 'a'), (2, 'a')
++> SELECT DISTINCT "distinct" FROM "distinct"
++---
++Error: invalid input: expected identifier, got DISTINCT
++Error: invalid input: expected identifier, got DISTINCT
++'a'
++
++# Plans.
++[plan]> SELECT DISTINCT g, v FROM t WHERE id > 1 ORDER BY g DESC LIMIT 2
++[plan]> SELECT DISTINCT * FROM t
++[plan]> SELECT COUNT(DISTINCT g), COUNT(g) FROM t
++[plan]> SELECT DISTINCT g FROM t LIMIT 2 OFFSET 1
++[plan]> SELECT DISTINCT g, COUNT(*) AS c FROM t GROUP BY g HAVING c > 1 ORDER BY c
++[plan]> SELECT DISTINCT g FROM t GROUP BY g HAVING COUNT(*) > 1
++[plan]> SELECT DISTINCT g FROM t WHERE FALSE
++[plan]> SELECT DISTINCT -v AS x FROM t ORDER BY -v
++[json]> EXPLAIN SELECT DISTINCT g, COUNT(DISTINCT v) FROM t GROUP BY g
++---
++Limit: 2
++└─ Order: t.g desc
++   └─ Distinct
++      └─ Projection: t.g, t.v
++         └─ Scan: t (t.id > 1)
++'y', 3
++'x', 1
++Distinct
++└─ Scan: t
++1, 'x', 1
++2, 'X', 2
++3, 'x', 1
++4, NULL, NULL
++5, 'y', 3
++6, NULL, NULL
++Aggregate: count(distinct t.g), count(t.g)
++└─ Scan: t
++3, 4
++Limit: 2
++└─ Offset: 1
++   └─ Distinct
++      └─ Projection: t.g
++         └─ Scan: t
++'X'
++NULL
++Order: c asc
++└─ Distinct
++   └─ Filter: c > 1
++      └─ Projection: t.g, #1 as c
++         └─ Aggregate: t.g, count(TRUE)
++            └─ Scan: t
++NULL, 2
++'x', 2
++Distinct
++└─ Remap: t.g (dropped: #1)
++   └─ Filter: #1 > 1
++      └─ Aggregate: t.g, count(TRUE)
++         └─ Scan: t
++NULL
++'x'
++Nothing
++Order: x asc
++└─ Distinct
++   └─ Projection: -t.v as x
++      └─ Scan: t
++NULL
++-3
++-2
++-1
++{"result":"explain","plan":{"statement":"select","root":{"node":"distinct","source":{"node":"aggregate","group_by":[{"column":1,"label":"t.g"}],"aggregates":[{"op":"count(distinct _)","args":[{"column":2,"label":"t.v"}]}],"source":{"node":"scan","table":"t","alias":null,"filter":null}}}}}
+diff --git a/tests/scripts/task/distinct_cluster b/tests/scripts/task/distinct_cluster
+new file mode 100644
+index 0000000..952a98d
+--- /dev/null
++++ b/tests/scripts/task/distinct_cluster
+@@ -0,0 +1,58 @@
++# SELECT DISTINCT and DISTINCT aggregates against a cluster.
++
++cluster nodes=3
++---
++ok
++
++c1:> CREATE TABLE t (id INT PRIMARY KEY, g STRING, v INT)
++c1:> INSERT INTO t VALUES (1, 'x', 1), (2, 'X', 2), (3, 'x', 1), (4, NULL, NULL), (5, 'y', 3), (6, NULL, NULL)
++---
++ok
++
++c2:[header]> SELECT DISTINCT g FROM t
++c2:[header]> SELECT DISTINCT g, v FROM t WHERE id > 1 ORDER BY g DESC LIMIT 2
++c2:[header]> SELECT g, COUNT(DISTINCT v) AS n, COUNT(v) FROM t GROUP BY g
++---
++c2: t.g
++c2: 'x'
++c2: 'X'
++c2: NULL
++c2: 'y'
++c2: t.g, t.v
++c2: 'y', 3
++c2: 'x', 1
++c2: t.g, n, 
++c2: NULL, 0, 0
++c2: 'X', 1, 1
++c2: 'x', 1, 2
++c2: 'y', 1, 1
++
++c1:> EXPLAIN SELECT DISTINCT g, v FROM t WHERE id > 1 ORDER BY g DESC LIMIT 2
++c1:> EXPLAIN SELECT DISTINCT * FROM t
++c1:> EXPLAIN SELECT COUNT(DISTINCT g), COUNT(g) FROM t
++---
++c1: Limit: 2
++c1: └─ Order: t.g desc
++c1:    └─ Distinct
++c1:       └─ Projection: t.g, t.v
++c1:          └─ Scan: t (t.id > 1)
++c1: Distinct
++c1: └─ Scan: t
++c1: Aggregate: count(distinct t.g), count(t.g)
++c1: └─ Scan: t
++
++c1:!> SELECT DISTINCT g FROM t ORDER BY v
++c1:!> SELECT SQRT(DISTINCT id) FROM t
++---
++c1: Error: invalid input: for SELECT DISTINCT, ORDER BY expressions must appear in select list
++c1: Error: invalid input: DISTINCT specified, but sqrt is not an aggregate function
++
++c1:> CREATE TABLE "distinct" (id INT PRIMARY KEY, "distinct" STRING)
++c1:!> CREATE TABLE distinct (id INT PRIMARY KEY)
++c1:table distinct
++---
++c1: Error: invalid input: expected identifier, got DISTINCT
++c1: CREATE TABLE "distinct" (
++c1:   id INTEGER PRIMARY KEY,
++c1:   "distinct" STRING DEFAULT NULL
++c1: )

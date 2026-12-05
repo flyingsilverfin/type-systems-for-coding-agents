@@ -1,0 +1,370 @@
+diff --git a/src/sql/parser/lexer.rs b/src/sql/parser/lexer.rs
+index 7c89259..7b114c0 100644
+--- a/src/sql/parser/lexer.rs
++++ b/src/sql/parser/lexer.rs
+@@ -91,6 +91,7 @@ pub enum Keyword {
+     As,
+     Asc,
+     Begin,
++    Between,
+     Bool,
+     Boolean,
+     By,
+@@ -113,6 +114,7 @@ pub enum Keyword {
+     Having,
+     If,
+     Import,
++    In,
+     Index,
+     Infinity,
+     Inner,
+@@ -177,6 +179,7 @@ impl TryFrom<&str> for Keyword {
+             "asc" => Self::Asc,
+             "and" => Self::And,
+             "begin" => Self::Begin,
++            "between" => Self::Between,
+             "bool" => Self::Bool,
+             "boolean" => Self::Boolean,
+             "by" => Self::By,
+@@ -199,6 +202,7 @@ impl TryFrom<&str> for Keyword {
+             "having" => Self::Having,
+             "if" => Self::If,
+             "import" => Self::Import,
++            "in" => Self::In,
+             "index" => Self::Index,
+             "infinity" => Self::Infinity,
+             "inner" => Self::Inner,
+@@ -261,6 +265,7 @@ impl Display for Keyword {
+             Self::Asc => "ASC",
+             Self::And => "AND",
+             Self::Begin => "BEGIN",
++            Self::Between => "BETWEEN",
+             Self::Bool => "BOOL",
+             Self::Boolean => "BOOLEAN",
+             Self::By => "BY",
+@@ -283,6 +288,7 @@ impl Display for Keyword {
+             Self::Having => "HAVING",
+             Self::If => "IF",
+             Self::Import => "IMPORT",
++            Self::In => "IN",
+             Self::Index => "INDEX",
+             Self::Infinity => "INFINITY",
+             Self::Inner => "INNER",
+diff --git a/src/sql/parser/parser.rs b/src/sql/parser/parser.rs
+index 8bded4a..771df6d 100644
+--- a/src/sql/parser/parser.rs
++++ b/src/sql/parser/parser.rs
+@@ -16,6 +16,11 @@ use crate::sql::types::DataType;
+ /// the planner.
+ pub struct Parser<'a> {
+     pub lexer: Peekable<Lexer<'a>>,
++    /// A NOT token consumed at the end of a DEFAULT expression, which belongs
++    /// to the column constraint that follows.
++    pending_not: bool,
++    /// True while parsing a column DEFAULT expression outside any brackets.
++    default_ctx: bool,
+ }
+ 
+ impl Parser<'_> {
+@@ -45,7 +50,7 @@ impl Parser<'_> {
+ 
+     /// Creates a new parser for the given raw SQL string.
+     fn new(input: &str) -> Parser<'_> {
+-        Parser { lexer: Lexer::new(input).peekable() }
++        Parser { lexer: Lexer::new(input).peekable(), pending_not: false, default_ctx: false }
+     }
+ 
+     /// Fetches the next lexer token, or errors if none is found.
+@@ -227,7 +232,14 @@ impl Parser<'_> {
+             index: false,
+             references: None,
+         };
+-        while let Some(keyword) = self.next_if_keyword() {
++        loop {
++            let keyword = if std::mem::take(&mut self.pending_not) {
++                Keyword::Not
++            } else if let Some(keyword) = self.next_if_keyword() {
++                keyword
++            } else {
++                break;
++            };
+             match keyword {
+                 Keyword::Primary => {
+                     self.expect(Keyword::Key.into())?;
+@@ -246,7 +258,12 @@ impl Parser<'_> {
+                     }
+                     column.nullable = Some(false)
+                 }
+-                Keyword::Default => column.default = Some(self.parse_expression()?),
++                Keyword::Default => {
++                    self.default_ctx = true;
++                    let expr = self.parse_expression();
++                    self.default_ctx = false;
++                    column.default = Some(expr?)
++                }
+                 Keyword::Unique => column.unique = true,
+                 Keyword::Index => column.index = true,
+                 Keyword::References => column.references = Some(self.next_ident()?),
+@@ -697,10 +714,16 @@ impl Parser<'_> {
+         // The right-hand side expression parsing will recursively apply any
+         // infix operators at or above this operator's precedence to the
+         // right-hand side.
+-        while let Some(infix) = self.parse_infix_operator_at(min_precedence) {
+-            let next_precedence = infix.precedence() + infix.associativity();
+-            let rhs = self.parse_expression_at(next_precedence)?;
+-            lhs = infix.into_expression(lhs, rhs);
++        loop {
++            if let Some(infix) = self.parse_infix_operator_at(min_precedence) {
++                let next_precedence = infix.precedence() + infix.associativity();
++                let rhs = self.parse_expression_at(next_precedence)?;
++                lhs = infix.into_expression(lhs, rhs);
++            } else if let Some((negated, keyword)) = self.parse_range_operator_at(min_precedence)? {
++                lhs = self.parse_range_operand(lhs, negated, keyword)?;
++            } else {
++                break;
++            }
+         }
+ 
+         // Apply any postfix operators after the binary operator. Consider e.g.
+@@ -737,13 +760,24 @@ impl Parser<'_> {
+ 
+             // Function call.
+             Token::Ident(name) if self.next_is(Token::OpenParen) => {
++                let outer = std::mem::replace(&mut self.default_ctx, false);
+                 let mut args = Vec::new();
+                 while !self.next_is(Token::CloseParen) {
+                     if !args.is_empty() {
+-                        self.expect(Token::Comma)?;
++                        if let Err(e) = self.expect(Token::Comma) {
++                            self.default_ctx = outer;
++                            return Err(e);
++                        }
++                    }
++                    match self.parse_expression() {
++                        Ok(arg) => args.push(arg),
++                        Err(e) => {
++                            self.default_ctx = outer;
++                            return Err(e);
++                        }
+                     }
+-                    args.push(self.parse_expression()?);
+                 }
++                self.default_ctx = outer;
+                 ast::Expression::Function(name, args)
+             }
+ 
+@@ -755,9 +789,13 @@ impl Parser<'_> {
+ 
+             // Parenthesized expression.
+             Token::OpenParen => {
+-                let expr = self.parse_expression()?;
+-                self.expect(Token::CloseParen)?;
+-                expr
++                let outer = std::mem::replace(&mut self.default_ctx, false);
++                let expr = self.parse_expression().and_then(|e| {
++                    self.expect(Token::CloseParen)?;
++                    Ok(e)
++                });
++                self.default_ctx = outer;
++                expr?
+             }
+ 
+             token => return errinput!("expected expression atom, found {token}"),
+@@ -778,9 +816,99 @@ impl Parser<'_> {
+         })
+     }
+ 
++    /// Parses the [NOT] BETWEEN or [NOT] IN keywords, if present and their
++    /// precedence (same as =) is at least min_precedence. Returns whether it
++    /// was negated and the keyword.
++    fn parse_range_operator_at(
++        &mut self,
++        min_precedence: Precedence,
++    ) -> Result<Option<(bool, Keyword)>> {
++        if self.pending_not || min_precedence > 4 {
++            return Ok(None);
++        }
++        match self.peek()? {
++            Some(Token::Keyword(k @ (Keyword::Between | Keyword::In))) => {
++                let k = *k;
++                self.next()?;
++                Ok(Some((false, k)))
++            }
++            Some(Token::Keyword(Keyword::Not)) => {
++                self.next()?;
++                let default_ctx = self.default_ctx;
++                match self.peek()? {
++                    Some(Token::Keyword(k @ (Keyword::Between | Keyword::In))) => {
++                        let k = *k;
++                        self.next()?;
++                        Ok(Some((true, k)))
++                    }
++                    _ if default_ctx => {
++                        self.pending_not = true;
++                        Ok(None)
++                    }
++                    _ => {
++                        let token = self.next()?;
++                        errinput!("unexpected token {token}")
++                    }
++                }
++            }
++            _ => Ok(None),
++        }
++    }
++
++    /// Parses the operands of BETWEEN or IN and desugars into the equivalent
++    /// comparison expression.
++    fn parse_range_operand(
++        &mut self,
++        lhs: ast::Expression,
++        negated: bool,
++        keyword: Keyword,
++    ) -> Result<ast::Expression> {
++        use ast::Operator::*;
++        let b = |e: ast::Expression| Box::new(e);
++        let expr: ast::Expression = if keyword == Keyword::Between {
++            let low = self.parse_expression_at(5)?;
++            self.expect(Keyword::And.into())?;
++            let high = self.parse_expression_at(5)?;
++            And(b(GreaterThanOrEqual(b(lhs.clone()), b(low)).into()), b(LessThanOrEqual(b(lhs), b(high)).into())).into()
++        } else {
++            self.expect(Token::OpenParen)?;
++            let outer = std::mem::replace(&mut self.default_ctx, false);
++            let mut result: Option<ast::Expression> = None;
++            loop {
++                let item = self.parse_expression();
++                let item = match item {
++                    Ok(item) => item,
++                    Err(e) => {
++                        self.default_ctx = outer;
++                        return Err(e);
++                    }
++                };
++                let eq: ast::Expression = Equal(b(lhs.clone()), b(item)).into();
++                result = Some(match result {
++                    None => eq,
++                    Some(prev) => Or(b(prev), b(eq)).into(),
++                });
++                if self.next_is(Token::Comma) {
++                    continue;
++                }
++                if let Err(e) = self.expect(Token::CloseParen) {
++                    self.default_ctx = outer;
++                    return Err(e);
++                }
++                break;
++            }
++            self.default_ctx = outer;
++            result.unwrap()
++        };
++        Ok(if negated { Not(b(expr)).into() } else { expr })
++    }
++
+     /// Parses an infix operator, if there is one and its precedence is at least
+     /// min_precedence.
+     fn parse_infix_operator_at(&mut self, min_precedence: Precedence) -> Option<InfixOperator> {
++        if self.pending_not {
++            return None;
++        }
+         self.next_if_map(|token| {
+             let operator = match token {
+                 Token::Asterisk => InfixOperator::Multiply,
+@@ -811,6 +939,9 @@ impl Parser<'_> {
+         &mut self,
+         min_precedence: Precedence,
+     ) -> Result<Option<PostfixOperator>> {
++        if self.pending_not {
++            return Ok(None);
++        }
+         // Handle IS (NOT) NULL/NAN separately, since it's multiple tokens.
+         if self.peek()? == Some(&Token::Keyword(Keyword::Is)) {
+             // We can't consume tokens unless the precedence is satisfied, so we
+diff --git a/src/sql/testscripts/task/extra b/src/sql/testscripts/task/extra
+new file mode 100644
+index 0000000..bdb2388
+--- /dev/null
++++ b/src/sql/testscripts/task/extra
+@@ -0,0 +1,82 @@
++> CREATE TABLE t (id INT PRIMARY KEY, v INT INDEX, s STRING)
++> INSERT INTO t VALUES (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'c')
++---
++ok
++
++> SELECT id FROM t WHERE v IN (10, 30, 10) ORDER BY id
++---
++1
++3
++
++> SELECT SUM(v) BETWEEN 50 AND 70, 20 BETWEEN MIN(v) AND MAX(v), 3 IN (COUNT(v), COUNT(*)) FROM t
++---
++TRUE, TRUE, TRUE
++
++> SELECT v BETWEEN 10 AND 20, COUNT(*) FROM t GROUP BY v BETWEEN 10 AND 20 ORDER BY 2
++---
++FALSE, 1
++TRUE, 2
++
++> SELECT 1 + 1 IN (2) AND TRUE, 1 IN (1) IN (TRUE), NOT 1 NOT IN (2), 2 IN (NULL) IS NULL
++---
++TRUE, TRUE, FALSE, TRUE
++
++!> SELECT 1 IN (1, 'a')
++---
++Error: invalid input: can't compare 1 and 'a'
++
++!> SELECT 1 NOT 2
++---
++Error: invalid input: unexpected token 2
++
++!> SELECT 1 IN ()
++---
++Error: invalid input: expected expression atom, found )
++
++!> SELECT 1 BETWEEN 1 OR 2
++---
++Error: invalid input: expected token AND, found OR
++
++!> SELECT 1 IN 1
++---
++Error: invalid input: expected token (, found 1
++
++!> SELECT 1 NOT
++---
++Error: invalid input: unexpected end of input
++
++> CREATE TABLE d (id INT PRIMARY KEY, n INT DEFAULT 1 NOT NULL, p BOOLEAN DEFAULT 2 NOT IN (1, 3) NOT NULL, q BOOLEAN DEFAULT 2 NOT BETWEEN 1 AND 3 NULL)
++---
++ok
++
++!> CREATE TABLE d2 (n INT DEFAULT 1 NOT 2)
++---
++Error: invalid input: expected token NULL, found 2
++
++!> CREATE TABLE d3 (n INT DEFAULT (1 NOT NULL))
++---
++Error: invalid input: unexpected token NULL
++
++!> CREATE TABLE d4 (n BOOLEAN DEFAULT 1 IN (1 NOT NULL))
++---
++Error: invalid input: unexpected token NULL
++
++!> CREATE TABLE d5 (n INT DEFAULT 1 NOT NULL NOT NULL)
++---
++Error: invalid input: nullability already set for column n
++
++> CREATE TABLE "in" (id INT PRIMARY KEY, "between" INT)
++---
++ok
++
++!> CREATE TABLE in (id INT)
++---
++Error: invalid input: expected identifier, got IN
++
++!> SELECT "in".between FROM "in"
++---
++Error: invalid input: expected identifier, got BETWEEN
++
++!> SELECT 1 AS in
++---
++Error: invalid input: expected identifier, got IN

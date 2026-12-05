@@ -1,0 +1,294 @@
+diff --git a/src/sql/parser/lexer.rs b/src/sql/parser/lexer.rs
+index 87bc3d3..46b7bc2 100644
+--- a/src/sql/parser/lexer.rs
++++ b/src/sql/parser/lexer.rs
+@@ -96,6 +96,7 @@ pub enum Keyword {
+     Asc,
+     Audit,
+     Begin,
++    Between,
+     Bool,
+     Boolean,
+     By,
+@@ -128,6 +129,7 @@ pub enum Keyword {
+     Having,
+     If,
+     Import,
++    In,
+     Index,
+     Infinity,
+     Inner,
+@@ -213,6 +215,7 @@ impl TryFrom<&str> for Keyword {
+             "audit" => Self::Audit,
+             "and" => Self::And,
+             "begin" => Self::Begin,
++            "between" => Self::Between,
+             "bool" => Self::Bool,
+             "boolean" => Self::Boolean,
+             "by" => Self::By,
+@@ -245,6 +248,7 @@ impl TryFrom<&str> for Keyword {
+             "having" => Self::Having,
+             "if" => Self::If,
+             "import" => Self::Import,
++            "in" => Self::In,
+             "index" => Self::Index,
+             "infinity" => Self::Infinity,
+             "inner" => Self::Inner,
+@@ -328,6 +332,7 @@ impl Display for Keyword {
+             Self::Audit => "AUDIT",
+             Self::And => "AND",
+             Self::Begin => "BEGIN",
++            Self::Between => "BETWEEN",
+             Self::Bool => "BOOL",
+             Self::Boolean => "BOOLEAN",
+             Self::By => "BY",
+@@ -360,6 +365,7 @@ impl Display for Keyword {
+             Self::Having => "HAVING",
+             Self::If => "IF",
+             Self::Import => "IMPORT",
++            Self::In => "IN",
+             Self::Index => "INDEX",
+             Self::Infinity => "INFINITY",
+             Self::Inner => "INNER",
+@@ -434,13 +440,14 @@ impl Display for Keyword {
+ 
+ impl Keyword {
+     /// All keywords.
+-    pub const ALL: [Keyword; 106] = [
++    pub const ALL: [Keyword; 108] = [
+         Self::Analyze,
+         Self::And,
+         Self::As,
+         Self::Asc,
+         Self::Audit,
+         Self::Begin,
++        Self::Between,
+         Self::Bool,
+         Self::Boolean,
+         Self::By,
+@@ -473,6 +480,7 @@ impl Keyword {
+         Self::Having,
+         Self::If,
+         Self::Import,
++        Self::In,
+         Self::Index,
+         Self::Infinity,
+         Self::Inner,
+@@ -560,6 +568,7 @@ impl Keyword {
+ /// lexical tokens (e.g. keyword, number, string, etc), which are passed on to
+ /// the SQL parser. In doing so, it strips away basic syntactic noise such as
+ /// whitespace, case, and quotes, and performs initial symbol validation.
++#[derive(Clone)]
+ pub struct Lexer<'a> {
+     input: &'a str,
+     chars: Peekable<Chars<'a>>,
+diff --git a/src/sql/parser/parser.rs b/src/sql/parser/parser.rs
+index 21194c5..2cd0c1a 100644
+--- a/src/sql/parser/parser.rs
++++ b/src/sql/parser/parser.rs
+@@ -16,6 +16,9 @@ use crate::sql::types::{DataType, Privilege};
+ /// the planner.
+ pub struct Parser<'a> {
+     pub lexer: Peekable<Lexer<'a>>,
++    /// True while parsing a column DEFAULT expression outside of any
++    /// parentheses, where a NOT may start a column constraint.
++    in_default: bool,
+ }
+ 
+ impl Parser<'_> {
+@@ -44,7 +47,7 @@ impl Parser<'_> {
+ 
+     /// Creates a new parser for the given raw SQL string.
+     fn new(input: &str) -> Parser<'_> {
+-        Parser { lexer: Lexer::new(input).peekable() }
++        Parser { lexer: Lexer::new(input).peekable(), in_default: false }
+     }
+ 
+     /// Fetches the next lexer token, or errors if none is found.
+@@ -312,7 +315,12 @@ impl Parser<'_> {
+                     }
+                     column.nullable = Some(false)
+                 }
+-                Keyword::Default => column.default = Some(self.parse_expression()?),
++                Keyword::Default => {
++                    self.in_default = true;
++                    let expr = self.parse_expression();
++                    self.in_default = false;
++                    column.default = Some(expr?)
++                }
+                 Keyword::Unique => column.unique = true,
+                 Keyword::Index => column.index = true,
+                 Keyword::References => column.references = Some(self.next_ident()?),
+@@ -995,6 +1003,79 @@ impl Parser<'_> {
+         self.parse_expression_at(0)
+     }
+ 
++    /// Parses an expression nested in parentheses or a list, where a NOT can
++    /// never start a column constraint.
++    fn parse_nested_expression(&mut self) -> Result<ast::Expression> {
++        let in_default = std::mem::replace(&mut self.in_default, false);
++        let result = self.parse_expression();
++        self.in_default = in_default;
++        result
++    }
++
++    /// Parses BETWEEN/IN (optionally negated) if next, with precedence at
++    /// least min_precedence, and desugars it into the equivalent expression.
++    fn parse_between_in(
++        &mut self,
++        lhs: &mut ast::Expression,
++        min_precedence: Precedence,
++    ) -> Result<bool> {
++        use ast::Operator::*;
++        if min_precedence > 4 {
++            return Ok(false);
++        }
++        let not = match self.peek()? {
++            Some(Token::Keyword(Keyword::Between | Keyword::In)) => false,
++            Some(Token::Keyword(Keyword::Not)) => {
++                if self.in_default {
++                    let mut ahead = self.lexer.clone();
++                    ahead.next();
++                    if !matches!(
++                        ahead.next(),
++                        Some(Ok(Token::Keyword(Keyword::Between | Keyword::In)))
++                    ) {
++                        return Ok(false);
++                    }
++                }
++                self.next()?;
++                true
++            }
++            _ => return Ok(false),
++        };
++        let expr = match self.next()? {
++            Token::Keyword(Keyword::Between) => {
++                let low = self.parse_expression_at(5)?;
++                self.expect(Keyword::And.into())?;
++                let high = self.parse_expression_at(5)?;
++                And(
++                    GreaterThanOrEqual(lhs.clone().into(), low.into()).into(),
++                    LessThanOrEqual(lhs.clone().into(), high.into()).into(),
++                )
++                .into()
++            }
++            Token::Keyword(Keyword::In) => {
++                self.expect(Token::OpenParen)?;
++                let mut result: Option<ast::Expression> = None;
++                loop {
++                    let e = self.parse_nested_expression()?;
++                    let eq: ast::Expression = Equal(lhs.clone().into(), e.into()).into();
++                    result = Some(match result {
++                        None => eq,
++                        Some(prev) => Or(prev.into(), eq.into()).into(),
++                    });
++                    if self.next_is(Token::Comma) {
++                        continue;
++                    }
++                    self.expect(Token::CloseParen)?;
++                    break;
++                }
++                result.unwrap()
++            }
++            token => return errinput!("unexpected token {token}"),
++        };
++        *lhs = if not { Not(expr.into()).into() } else { expr };
++        Ok(true)
++    }
++
+     /// Parses an expression at the given minimum precedence.
+     fn parse_expression_at(&mut self, min_precedence: Precedence) -> Result<ast::Expression> {
+         // If the left-hand side is a prefix operator, recursively parse it and
+@@ -1019,10 +1100,16 @@ impl Parser<'_> {
+         // The right-hand side expression parsing will recursively apply any
+         // infix operators at or above this operator's precedence to the
+         // right-hand side.
+-        while let Some(infix) = self.parse_infix_operator_at(min_precedence) {
+-            let next_precedence = infix.precedence() + infix.associativity();
+-            let rhs = self.parse_expression_at(next_precedence)?;
+-            lhs = infix.into_expression(lhs, rhs);
++        loop {
++            if let Some(infix) = self.parse_infix_operator_at(min_precedence) {
++                let next_precedence = infix.precedence() + infix.associativity();
++                let rhs = self.parse_expression_at(next_precedence)?;
++                lhs = infix.into_expression(lhs, rhs);
++                continue;
++            }
++            if !self.parse_between_in(&mut lhs, min_precedence)? {
++                break;
++            }
+         }
+ 
+         // Apply any postfix operators after the binary operator. Consider e.g.
+@@ -1067,7 +1154,7 @@ impl Parser<'_> {
+                     if !args.is_empty() {
+                         self.expect(Token::Comma)?;
+                     }
+-                    args.push(self.parse_expression()?);
++                    args.push(self.parse_nested_expression()?);
+                 }
+                 ast::Expression::Function(name, args)
+             }
+@@ -1080,7 +1167,7 @@ impl Parser<'_> {
+ 
+             // Parenthesized expression.
+             Token::OpenParen => {
+-                let expr = self.parse_expression()?;
++                let expr = self.parse_nested_expression()?;
+                 self.expect(Token::CloseParen)?;
+                 expr
+             }
+diff --git a/src/sql/testscripts/ext5/sys_language b/src/sql/testscripts/ext5/sys_language
+index a9801e5..132a75d 100644
+--- a/src/sql/testscripts/ext5/sys_language
++++ b/src/sql/testscripts/ext5/sys_language
+@@ -26,6 +26,7 @@ toydb_keywords.word, toydb_keywords.category
+ 'ASC', 'reserved'
+ 'AUDIT', 'reserved'
+ 'BEGIN', 'statement'
++'BETWEEN', 'reserved'
+ 'BOOL', 'type'
+ 'BOOLEAN', 'type'
+ 'BY', 'reserved'
+@@ -58,6 +59,7 @@ toydb_keywords.word, toydb_keywords.category
+ 'HAVING', 'reserved'
+ 'IF', 'reserved'
+ 'IMPORT', 'statement'
++'IN', 'reserved'
+ 'INDEX', 'reserved'
+ 'INFINITY', 'literal'
+ 'INNER', 'reserved'
+@@ -132,7 +134,7 @@ toydb_keywords.word, toydb_keywords.category
+ ---
+ 'literal', 5
+ 'operator', 5
+-'reserved', 61
++'reserved', 63
+ 'statement', 26
+ 'type', 9
+ 'AND'
+diff --git a/src/sql/testscripts/ext5/sys_queries b/src/sql/testscripts/ext5/sys_queries
+index d0bac81..5ce5eee 100644
+--- a/src/sql/testscripts/ext5/sys_queries
++++ b/src/sql/testscripts/ext5/sys_queries
+@@ -34,7 +34,7 @@ Projection: wide.n
+ > SELECT count(*) FROM toydb_keywords
+ ---
+ 'none'
+-106
++108
+ 
+ # Statements other than queries fail as for a name that is not a table.
+ !> INSERT INTO toydb_tables VALUES ('x', 'admin', 'id', 1, 0, 0)
+diff --git a/tests/scripts/ext5/sys_cluster b/tests/scripts/ext5/sys_cluster
+index edf0707..d74cc34 100644
+--- a/tests/scripts/ext5/sys_cluster
++++ b/tests/scripts/ext5/sys_cluster
+@@ -36,6 +36,6 @@ c1: 'u'
+ c2: 't'
+ c3: 't', 'id'
+ c3: 'u', 'k'
+-c2: 106, 'ANALYZE', 'WRITE'
++c2: 108, 'ANALYZE', 'WRITE'
+ c3: 'aggregate', 5
+ c3: 'scalar', 1

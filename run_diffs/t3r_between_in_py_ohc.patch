@@ -1,0 +1,479 @@
+diff --git a/tests/sql/parser/test_lexer.py b/tests/sql/parser/test_lexer.py
+index c512aed..58e0d7c 100644
+--- a/tests/sql/parser/test_lexer.py
++++ b/tests/sql/parser/test_lexer.py
+@@ -254,7 +254,7 @@ class TestLexer(unittest.TestCase):
+     def test_keywords(self) -> None:
+         """All keywords are lexed case-insensitively, display as uppercase,
+         and can't be used as identifiers unless quoted."""
+-        self.assertEqual(len(Keyword), 75)
++        self.assertEqual(len(Keyword), 77)
+         for keyword in Keyword:
+             with self.subTest(keyword=keyword):
+                 self.assertEqual(Keyword.try_from(keyword.value), keyword)
+diff --git a/toydb/sql/parser/lexer.py b/toydb/sql/parser/lexer.py
+index babd054..763fd2b 100644
+--- a/toydb/sql/parser/lexer.py
++++ b/toydb/sql/parser/lexer.py
+@@ -283,6 +283,7 @@ class Keyword(enum.Enum):
+     As = "as"
+     Asc = "asc"
+     Begin = "begin"
++    Between = "between"
+     Bool = "bool"
+     Boolean = "boolean"
+     By = "by"
+@@ -304,6 +305,7 @@ class Keyword(enum.Enum):
+     Group = "group"
+     Having = "having"
+     If = "if"
++    In = "in"
+     Import = "import"
+     Index = "index"
+     Infinity = "infinity"
+diff --git a/toydb/sql/parser/parser.py b/toydb/sql/parser/parser.py
+index bb84b34..bae00dd 100644
+--- a/toydb/sql/parser/parser.py
++++ b/toydb/sql/parser/parser.py
+@@ -44,9 +44,20 @@ class Peekable[T]:
+             raise item
+         return item
+ 
++    def peek_second(self) -> T | None:
++        """Returns the item after the next one without consuming anything, or
++        None if exhausted. Raises an error if either item is an error."""
++        self.peek()
++        if len(self.peeked) < 2:
++            self.peeked.append(None if self.peeked[0] is None else self._fetch())
++        item = self.peeked[1]
++        if isinstance(item, Error):
++            raise item
++        return item
++
+     def next(self) -> T | None:
+         """Consumes and returns the next item, or None if exhausted."""
+-        item = self.peeked.pop() if self.peeked else self._fetch()
++        item = self.peeked.pop(0) if self.peeked else self._fetch()
+         if isinstance(item, Error):
+             raise item
+         return item
+@@ -66,6 +77,10 @@ class Parser:
+     def __init__(self, input: str) -> None:
+         """Creates a new parser for the given raw SQL string."""
+         self.lexer: Peekable[Token] = Peekable(Lexer(input))
++        self.default_constraints = False
++        """True while parsing the top level of a column DEFAULT expression,
++        which may be followed by column constraints such as NOT NULL. A NOT
++        then only continues the expression if followed by BETWEEN or IN."""
+ 
+     @staticmethod
+     def parse(statement: str) -> ast.Statement:
+@@ -311,7 +326,11 @@ class Parser:
+                         raise errinput(f"nullability already set for column {column.name}")
+                     column.nullable = False
+                 case Keyword.Default:
+-                    column.default = self.parse_expression()
++                    self.default_constraints = True
++                    try:
++                        column.default = self.parse_expression()
++                    finally:
++                        self.default_constraints = False
+                 case Keyword.Unique:
+                     column.unique = True
+                 case Keyword.Index:
+@@ -725,7 +744,12 @@ class Parser:
+         # The right-hand side expression parsing will recursively apply any
+         # infix operators at or above this operator's precedence to the
+         # right-hand side.
+-        while (infix := self.parse_infix_operator_at(min_precedence)) is not None:
++        while True:
++            if (expr := self.parse_between_in_at(min_precedence, lhs)) is not None:
++                lhs = expr
++                continue
++            if (infix := self.parse_infix_operator_at(min_precedence)) is None:
++                break
+             next_precedence = infix.precedence() + infix.associativity()
+             rhs = self.parse_expression_at(next_precedence)
+             lhs = infix.into_expression(lhs, rhs)
+@@ -737,6 +761,69 @@ class Parser:
+ 
+         return lhs
+ 
++    def parse_nested_expression(self) -> ast.Expression:
++        """Parses a full expression nested in delimiters (parentheses,
++        function arguments, IN lists), where no column constraint can
++        follow."""
++        default_constraints = self.default_constraints
++        self.default_constraints = False
++        try:
++            return self.parse_expression()
++        finally:
++            self.default_constraints = default_constraints
++
++    def parse_between_in_at(
++        self, min_precedence: "Precedence", lhs: ast.Expression
++    ) -> ast.Expression | None:
++        """Parses a [NOT] BETWEEN low AND high or [NOT] IN (list) predicate
++        with the given left-hand side, if there is one and its precedence is
++        at least min_precedence. The predicate is expanded into the
++        equivalent comparisons, AND, OR and NOT."""
++        if BETWEEN_IN_PRECEDENCE < min_precedence:
++            return None
++        between, in_, not_ = (_token(k) for k in (Keyword.Between, Keyword.In, Keyword.Not))
++        try:
++            token = self.peek()
++            if token == not_ and self.default_constraints:
++                if self.lexer.peek_second() not in (between, in_):
++                    return None
++        except Error:
++            return None
++        if token == not_:
++            self.lexer.next()
++            negated = True
++            token = self.next()
++            if token not in (between, in_):
++                raise errinput(f"unexpected token {token}")
++        elif token in (between, in_):
++            self.lexer.next()
++            negated = False
++        else:
++            return None
++
++        expr = ast.Expression.from_operator
++        rhs_precedence = BETWEEN_IN_PRECEDENCE + Associativity.Left
++        if token == between:
++            low = self.parse_expression_at(rhs_precedence)
++            self.expect(Keyword.And)
++            high = self.parse_expression_at(rhs_precedence)
++            result = expr(
++                ast.Operator.And(
++                    expr(ast.Operator.GreaterThanOrEqual(lhs, low)),
++                    expr(ast.Operator.LessThanOrEqual(lhs, high)),
++                )
++            )
++        else:
++            self.expect(Token.OpenParen())
++            result = expr(ast.Operator.Equal(lhs, self.parse_nested_expression()))
++            while self.next_is(Token.Comma()):
++                rhs = expr(ast.Operator.Equal(lhs, self.parse_nested_expression()))
++                result = expr(ast.Operator.Or(result, rhs))
++            self.expect(Token.CloseParen())
++        if negated:
++            result = expr(ast.Operator.Not(result))
++        return result
++
+     def parse_expression_atom(self) -> ast.Expression:
+         """Parses an expression atom. This is either:
+ 
+@@ -775,7 +862,7 @@ class Parser:
+                 while not self.next_is(Token.CloseParen()):
+                     if args:
+                         self.expect(Token.Comma())
+-                    args.append(self.parse_expression())
++                    args.append(self.parse_nested_expression())
+                 return ast.Expression.Function(name, tuple(args))
+ 
+             # Column name, either qualified as table.column or unqualified.
+@@ -786,7 +873,7 @@ class Parser:
+ 
+             # Parenthesized expression.
+             case Token.OpenParen():
+-                expr = self.parse_expression()
++                expr = self.parse_nested_expression()
+                 self.expect(Token.CloseParen())
+                 return expr
+ 
+@@ -918,6 +1005,9 @@ def _parse_float(number: str) -> float:
+ type Precedence = int
+ """Operator precedence."""
+ 
++BETWEEN_IN_PRECEDENCE: Precedence = 4
++"""The precedence of [NOT] BETWEEN and [NOT] IN, the same as =."""
++
+ 
+ class Associativity(enum.Enum):
+     """Operator associativity."""
+diff --git a/tests/e2e/scripts/task/between_in b/tests/e2e/scripts/task/between_in
+new file mode 100644
+index 0000000..aca504b
+--- /dev/null
++++ b/tests/e2e/scripts/task/between_in
+@@ -0,0 +1,39 @@
++# BETWEEN and IN against a cluster.
++
++cluster nodes=3
++---
++ok
++
++c1:> CREATE TABLE t (id INT PRIMARY KEY, v INT INDEX, flag BOOLEAN DEFAULT 2 BETWEEN 1 AND 3)
++c1:> INSERT INTO t (id, v) VALUES (1, 10), (2, 20), (3, 30)
++c2:> SELECT id, v NOT IN (20), flag FROM t WHERE v BETWEEN 10 AND 20 OR id IN (3) ORDER BY id
++---
++c2: 1, TRUE, TRUE
++c2: 2, FALSE, TRUE
++c2: 3, TRUE, TRUE
++
++c1:> BEGIN
++c2:> BEGIN
++c1:> UPDATE t SET flag = v IN (10, 30) WHERE id BETWEEN 1 AND 2
++c2:> SELECT id, flag FROM t WHERE id IN (1, 2) ORDER BY id
++c1:> COMMIT
++c2:!> UPDATE t SET v = 0 WHERE id IN (1)
++c2:> ROLLBACK
++c3:> SELECT id, flag FROM t ORDER BY id
++c3:!> SELECT 1 IN ('a')
++c3:!> SELECT 1 NOT 2
++table t
++---
++c2: 1, TRUE
++c2: 2, TRUE
++c2: Error: serialization failure, retry transaction
++c3: 1, TRUE
++c3: 2, FALSE
++c3: 3, TRUE
++c3: Error: invalid input: can't compare 1 and 'a'
++c3: Error: invalid input: unexpected token 2
++CREATE TABLE t (
++  id INTEGER PRIMARY KEY,
++  v INTEGER DEFAULT NULL INDEX,
++  flag BOOLEAN DEFAULT TRUE
++)
+diff --git a/tests/sql/testscripts/task/between_in_planner b/tests/sql/testscripts/task/between_in_planner
+new file mode 100644
+index 0000000..df2be46
+--- /dev/null
++++ b/tests/sql/testscripts/task/between_in_planner
+@@ -0,0 +1,26 @@
++# BETWEEN and IN in aliases, HAVING and ORDER BY over aggregates.
++
++> CREATE TABLE t (id INT PRIMARY KEY, g STRING, v INT UNIQUE)
++> INSERT INTO t VALUES (1, 'x', 10), (2, 'x', 20), (3, 'y', 30), (4, 'y', 40), (5, 'z', NULL)
++---
++ok
++
++> SELECT id, v BETWEEN 15 AND 35 AS mid FROM t ORDER BY mid DESC, id LIMIT 3 OFFSET 1
++> SELECT g FROM t GROUP BY g HAVING SUM(v) BETWEEN 25 AND 35 OR g IN ('z')
++> SELECT g, COUNT(*) FROM t GROUP BY g HAVING MAX(v) NOT IN (20) ORDER BY MIN(v) IN (30) DESC, g
++> SELECT g FROM t WHERE v IN (10, 40, NAN) OR v IS NULL ORDER BY g
++> SELECT id FROM t WHERE NOT v BETWEEN 15 AND 35 AND id IN (1, 4, 5) ORDER BY id
++!> SELECT id FROM t WHERE v IN (SELECT_ERR) ORDER BY id
++---
++3, TRUE
++1, FALSE
++4, FALSE
++'x'
++'z'
++'y', 2
++'x'
++'y'
++'z'
++1
++4
++Error: invalid input: unknown column select_err
+diff --git a/tests/sql/testscripts/task/between_in_spec b/tests/sql/testscripts/task/between_in_spec
+new file mode 100644
+index 0000000..4043a1c
+--- /dev/null
++++ b/tests/sql/testscripts/task/between_in_spec
+@@ -0,0 +1,201 @@
++# BETWEEN and IN: semantics, precedence, errors.
++
++> SELECT 2 BETWEEN 1 AND 3, 1 BETWEEN 1 AND 3, 3 BETWEEN 1 AND 3, 2 BETWEEN 3 AND 1, 2 NOT BETWEEN 3 AND 1
++> SELECT 1 IN (1.0), 2 BETWEEN 1.5 AND 2.0, 'a' IN ('A'), FALSE < TRUE IN (TRUE)
++> SELECT NAN IN (NAN), NAN BETWEEN 0 AND 1, NAN NOT BETWEEN 0 AND 1
++> SELECT NULL IN (1, 2), NULL NOT IN (1, 2), NULL IN (NULL)
++> SELECT 1 IN (1, NULL), 1 IN (2, NULL), 1 NOT IN (1, NULL), 1 NOT IN (2, NULL)
++> SELECT NULL BETWEEN 1 AND 3, 2 BETWEEN NULL AND 3, 2 BETWEEN 1 AND NULL, NULL NOT BETWEEN 1 AND 3
++> SELECT 5 BETWEEN NULL AND 3, 0 BETWEEN 1 AND NULL, 5 NOT BETWEEN NULL AND 3, 0 NOT BETWEEN 1 AND NULL
++> SELECT NULL IN ('a', 1), NULL BETWEEN 'a' AND TRUE, 1 IN (1, 1, 1)
++---
++TRUE, TRUE, TRUE, FALSE, TRUE
++TRUE, TRUE, FALSE, TRUE
++FALSE, FALSE, TRUE
++NULL, NULL, NULL
++TRUE, NULL, FALSE, NULL
++NULL, NULL, NULL, NULL
++FALSE, FALSE, TRUE, TRUE
++NULL, NULL, TRUE
++
++!> SELECT 1 IN ('a')
++!> SELECT 'a' NOT IN (TRUE)
++!> SELECT 1 BETWEEN 'a' AND 2
++!> SELECT 'a' BETWEEN 1 AND 2
++!> SELECT 1 IN (1, 'a')
++!> SELECT 1 BETWEEN 2 AND 'a'
++!> SELECT 1 IN (1, 1 / 0)
++!> SELECT 2 BETWEEN 1 AND 3 AND 4
++---
++Error: invalid input: can't compare 1 and 'a'
++Error: invalid input: can't compare 'a' and TRUE
++Error: invalid input: can't compare 1 and 'a'
++Error: invalid input: can't compare 'a' and 1
++Error: invalid input: can't compare 1 and 'a'
++Error: invalid input: can't compare 1 and 'a'
++Error: invalid input: can't divide by zero
++Error: invalid input: can't AND TRUE and 4
++
++> SELECT 1 + 1 BETWEEN 1 AND 3, 1 < 2 IN (TRUE), 1 = 1 IN (TRUE), 'a' LIKE 'a' IN (TRUE)
++> SELECT 5 BETWEEN 1 AND 2 + 4, 2 BETWEEN 1 AND 3 AND FALSE, 1 + 1 IN (2) AND TRUE, 1 + 1 BETWEEN 1 AND 3 OR FALSE
++> SELECT 1 IN (1) = TRUE, 1 IN (1) IN (TRUE), 1 BETWEEN 0 AND 2 = TRUE, 3 BETWEEN 1 AND 2 BETWEEN FALSE AND FALSE
++> SELECT 2 IN (NULL) IS NULL, NULL IS NULL IN (TRUE), NOT 1 IN (2), NOT 1 NOT IN (2)
++> SELECT 2 between 1 and 3, 2 nOt iN (2), TRUE IN (TRUE AND FALSE OR 1 = 1)
++> SELECT 2 BETWEEN 1 AND 3 AS b, 1 IN (2) AS "in"
++---
++TRUE, TRUE, TRUE, TRUE
++TRUE, FALSE, TRUE, TRUE
++TRUE, TRUE, TRUE, TRUE
++TRUE, TRUE, TRUE, FALSE
++TRUE, FALSE, TRUE
++TRUE, FALSE
++
++!> SELECT 1 IN ()
++!> SELECT 1 NOT IN ()
++!> SELECT 1 IN (1, )
++!> SELECT 1 IN (1 2)
++!> SELECT 1 NOT IN (1, 2; 3)
++!> SELECT 1 IN 1
++!> SELECT 1 NOT IN 1, 2
++!> SELECT 1 BETWEEN 1 OR 2
++!> SELECT 1 BETWEEN 1, 2
++!> SELECT 1 BETWEEN 1 2
++!> SELECT 1 IN
++!> SELECT 1 IN (1, 2
++!> SELECT 1 BETWEEN 1
++!> SELECT 1 BETWEEN 1 AND
++!> SELECT 1 NOT
++!> SELECT 1 NOT 2
++!> SELECT 1 NOT NULL
++!> SELECT IN (1)
++!> SELECT BETWEEN 1 AND 2
++!> SELECT 1 AS in
++!> CREATE TABLE between (id INT PRIMARY KEY)
++!> CREATE TABLE t (id INT PRIMARY KEY, in INT)
++---
++Error: invalid input: expected expression atom, found )
++Error: invalid input: expected expression atom, found )
++Error: invalid input: expected expression atom, found )
++Error: invalid input: expected token ), found 2
++Error: invalid input: expected token ), found ;
++Error: invalid input: expected token (, found 1
++Error: invalid input: expected token (, found 1
++Error: invalid input: expected token AND, found OR
++Error: invalid input: expected token AND, found ,
++Error: invalid input: expected token AND, found 2
++Error: invalid input: unexpected end of input
++Error: invalid input: unexpected end of input
++Error: invalid input: unexpected end of input
++Error: invalid input: unexpected end of input
++Error: invalid input: unexpected end of input
++Error: invalid input: unexpected token 2
++Error: invalid input: unexpected token NULL
++Error: invalid input: expected expression atom, found IN
++Error: invalid input: expected expression atom, found BETWEEN
++Error: invalid input: expected identifier, got IN
++Error: invalid input: expected identifier, got BETWEEN
++Error: invalid input: expected identifier, got IN
++
++> CREATE TABLE "in" (id INT PRIMARY KEY, "between" INT)
++> CREATE TABLE inbox (id INT PRIMARY KEY, pin INT, between_ INT)
++!> SELECT in.id FROM "in"
++!> SELECT "in".between FROM "in"
++> SELECT "in"."between" FROM "in"
++schema
++---
++Error: invalid input: expected expression atom, found IN
++Error: invalid input: expected identifier, got BETWEEN
++CREATE TABLE "in" (
++  id INTEGER PRIMARY KEY,
++  "between" INTEGER DEFAULT NULL
++)
++CREATE TABLE inbox (
++  id INTEGER PRIMARY KEY,
++  pin INTEGER DEFAULT NULL,
++  between_ INTEGER DEFAULT NULL
++)
++
++> CREATE TABLE d (id INT PRIMARY KEY, n INT DEFAULT 1 NOT NULL, p BOOLEAN DEFAULT 2 NOT IN (1, 3) NOT NULL, q BOOLEAN DEFAULT 2 NOT BETWEEN 1 AND 3 NULL, flag BOOLEAN DEFAULT 2 BETWEEN 1 AND 3)
++!> CREATE TABLE e (id INT PRIMARY KEY, n INT DEFAULT 1 NOT 2)
++!> CREATE TABLE e (id INT PRIMARY KEY, n INT DEFAULT 1 NOT NULL NOT NULL)
++!> CREATE TABLE e (id INT PRIMARY KEY, n INT DEFAULT (1 NOT NULL))
++!> CREATE TABLE e (id INT PRIMARY KEY, n BOOLEAN DEFAULT 1 IN (1 NOT NULL))
++schema d
++---
++Error: invalid input: expected token NULL, found 2
++Error: invalid input: nullability already set for column n
++Error: invalid input: unexpected token NULL
++Error: invalid input: unexpected token NULL
++CREATE TABLE d (
++  id INTEGER PRIMARY KEY,
++  n INTEGER NOT NULL DEFAULT 1,
++  p BOOLEAN NOT NULL DEFAULT TRUE,
++  q BOOLEAN DEFAULT FALSE,
++  flag BOOLEAN DEFAULT TRUE
++)
++
++> CREATE TABLE t (id INT PRIMARY KEY, s STRING, v INT INDEX, lo INT, hi INT, flag BOOLEAN)
++> INSERT INTO t VALUES (1, 'a', 10, 5, 15, NULL), (2, 'b', 20, 25, 30, NULL), (3, 'c', 30, 1, 100, NULL), (4, NULL, NULL, 0, 0, 5 IN (1, 2))
++!> SELECT id FROM t WHERE s NOT IN ('a', 2)
++!> SELECT id FROM t WHERE x IN (1)
++!> DELETE FROM t WHERE id NOT 1
++!> SELECT id FROM t WHERE v BETWEEN 1 ORDER BY id
++[plan]> SELECT id FROM t WHERE id IN (1, 3, 3)
++[plan]> SELECT id FROM t WHERE v IN (10, 30, NULL) ORDER BY id
++> SELECT id FROM t WHERE v BETWEEN lo AND hi ORDER BY id
++> SELECT id FROM t WHERE 10 IN (v, lo, hi) OR id NOT BETWEEN 2 AND 4 ORDER BY id
++> SELECT s FROM t ORDER BY v BETWEEN 10 AND 20 DESC, id DESC
++> SELECT 'yes' WHERE 3 IN (1, 2, 3)
++[header]> SELECT v BETWEEN 10 AND 30, COUNT(*) FROM t GROUP BY v BETWEEN 10 AND 30
++> SELECT SUM(v) BETWEEN 50 AND 60, 20 BETWEEN MIN(v) AND MAX(v), 4 IN (COUNT(v), COUNT(*)), COUNT(v IN (10, 20)), MAX(v BETWEEN 10 AND 20) FROM t
++> SELECT lo > 0, COUNT(*) FROM t GROUP BY lo > 0 HAVING SUM(v) BETWEEN 40 AND 70
++> SELECT a.id, b.id FROM t a JOIN t b ON a.v BETWEEN b.lo AND b.hi ORDER BY a.id, b.id
++> SELECT a.id, b.id FROM t a LEFT JOIN t b ON b.id IN (a.id * 2, 99) ORDER BY a.id
++> UPDATE t SET flag = v BETWEEN 15 AND 55 WHERE id IN (1, 2, 3)
++> SELECT id, flag FROM t ORDER BY id
++> DELETE FROM t WHERE v NOT BETWEEN 15 AND 55
++> SELECT id FROM t ORDER BY id
++---
++Error: invalid input: can't compare 'a' and 2
++Error: invalid input: unknown column x
++Error: invalid input: unexpected token 1
++Error: invalid input: expected token AND, found ORDER
++Projection: t.id
++└─ KeyLookup: t (1, 3, 3)
++1
++3
++3
++Order: t.id asc
++└─ Projection: t.id
++   └─ IndexLookup: t.v (10, 30)
++1
++3
++1
++3
++1
++'b'
++'a'
++'c'
++NULL
++'yes'
++, 
++NULL, 1
++TRUE, 3
++TRUE, TRUE, TRUE, 3, TRUE
++TRUE, 3
++1, 1
++1, 3
++2, 3
++3, 2
++3, 3
++1, 2
++2, 4
++3, NULL
++4, NULL
++1, FALSE
++2, TRUE
++3, TRUE
++4, FALSE
++2
++3
++4

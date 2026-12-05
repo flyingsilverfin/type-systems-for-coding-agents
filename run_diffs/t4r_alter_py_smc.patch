@@ -1,0 +1,1801 @@
+diff --git a/tests/sql/parser/test_lexer.py b/tests/sql/parser/test_lexer.py
+index bcc4508..27ecc8d 100644
+--- a/tests/sql/parser/test_lexer.py
++++ b/tests/sql/parser/test_lexer.py
+@@ -275,7 +275,7 @@ class TestLexer(unittest.TestCase):
+     def test_keywords(self) -> None:
+         """All keywords are lexed case-insensitively, display as uppercase,
+         and can't be used as identifiers unless quoted."""
+-        self.assertEqual(len(Keyword), 87)
++        self.assertEqual(len(Keyword), 92)
+         for keyword in Keyword:
+             with self.subTest(keyword=keyword):
+                 self.assertEqual(Keyword.try_from(keyword.value), keyword)
+diff --git a/toydb/bin/toysql.py b/toydb/bin/toysql.py
+index 8ff9558..be28adb 100644
+--- a/toydb/bin/toysql.py
++++ b/toydb/bin/toysql.py
+@@ -223,6 +223,8 @@ Transactions: {active_txns} active, {versions} total
+                     print(f"Dropped table {name}")
+                 else:
+                     print(f"Table {name} does not exist")
++            case StatementResult.AlterTable(name):
++                print(f"Altered table {name}")
+             case StatementResult.Explain(plan):
+                 print(plan)
+             case StatementResult.Select(columns, rows):
+diff --git a/toydb/encoding/format.py b/toydb/encoding/format.py
+index f815b9b..50f1408 100644
+--- a/toydb/encoding/format.py
++++ b/toydb/encoding/format.py
+@@ -264,6 +264,7 @@ class SQLCommand(Formatter):
+                 | Write.SetStatistics(txn=txn)
+                 | Write.CreateView(txn=txn)
+                 | Write.DropView(txn=txn)
++                | Write.AlterTable(txn=txn)
+             ):
+                 pass
+             case _:
+@@ -295,6 +296,8 @@ class SQLCommand(Formatter):
+                 fmtcommand = str(view)
+             case Write.DropView(view=view):
+                 fmtcommand = f"DROP VIEW {view}"
++            case Write.AlterTable(table=table, alteration=alteration):
++                fmtcommand = f"ALTER TABLE {table} {alteration}"
+             case _:
+                 raise Panic(f"unknown write {write!r}")
+         return f"{fmttxn}{fmtcommand}"
+diff --git a/toydb/sql/engine/engine.py b/toydb/sql/engine/engine.py
+index 7d0d18a..0cd508c 100644
+--- a/toydb/sql/engine/engine.py
++++ b/toydb/sql/engine/engine.py
+@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Generic, TypeVar
+ 
+ from toydb.error import errinput
+ from toydb.sql.engine.changes import Change
+-from toydb.sql.types import Expression, Row, Rows, Table, Value
++from toydb.sql.types import Alteration, Expression, Row, Rows, Table, Value
+ from toydb.sql.types.statistics import TableStatistics
+ from toydb.sql.types.view import View
+ from toydb.storage import mvcc
+@@ -21,8 +21,8 @@ if TYPE_CHECKING:
+ class Catalog(ABC):
+     """The catalog stores table schema information. It must be implemented for
+     Transaction, and is thus fully transactional. For simplicity, it only
+-    supports creating and dropping tables -- there are no ALTER TABLE schema
+-    changes, nor CREATE INDEX. It also stores the column statistics computed
++    supports creating and dropping tables and adding, dropping and renaming
++    columns -- there is no CREATE INDEX. It also stores the column statistics computed
+     by ANALYZE."""
+ 
+     @abstractmethod
+@@ -34,6 +34,12 @@ class Catalog(ABC):
+         """Drops a table. Errors if it does not exist, unless if_exists is
+         true. Returns true if the table existed and was deleted."""
+ 
++    @abstractmethod
++    def alter_table(self, table: str, alteration: Alteration) -> None:
++        """Adds, drops or renames a column of a table, and updates its rows
++        and indexes. Errors if the table or column does not exist, or the
++        alteration is invalid. A failed alteration changes nothing."""
++
+     @abstractmethod
+     def get_table(self, table: str) -> Table | None:
+         """Fetches a table schema, or None if it doesn't exist."""
+diff --git a/toydb/sql/engine/local.py b/toydb/sql/engine/local.py
+index b0b8262..de39947 100644
+--- a/toydb/sql/engine/local.py
++++ b/toydb/sql/engine/local.py
+@@ -3,7 +3,8 @@
+ Mirrors `src/sql/engine/local.rs`.
+ """
+ 
+-from dataclasses import dataclass
++from dataclasses import dataclass, replace
++from itertools import islice
+ from typing import ClassVar, Generic, TypeVar
+ 
+ from toydb import encoding, storage
+@@ -15,7 +16,7 @@ from toydb.iter import FilterMap, Map
+ from toydb.sql.engine import engine as sql_engine
+ from toydb.sql.engine.changes import Change, ChangeKind, ChangeLog, format_row, format_table
+ from toydb.sql.engine.engine import Catalog
+-from toydb.sql.types import Column, Expression, Row, Rows, Table, Value
++from toydb.sql.types import Alteration, Column, Expression, Row, Rows, Table, Value
+ from toydb.sql.types.statistics import TableStatistics
+ from toydb.sql.types.view import View
+ from toydb.storage import mvcc
+@@ -536,6 +537,148 @@ class Transaction(sql_engine.Transaction, Generic[E]):
+         self.record(schema.name, ChangeKind.DropTable)
+         return True
+ 
++    def alter_table(self, table: str, alteration: Alteration) -> None:
++        schema = self.must_get_table(table)
++
++        # Validate the alteration and build the new schema, before making any
++        # change: a failed alteration must not leave anything behind.
++        match alteration:
++            case Alteration.Add(column):
++                altered = self.check_add_column(schema, column)
++            case Alteration.Drop(name):
++                altered = self.check_drop_column(schema, name)
++            case Alteration.Rename(name, to):
++                altered = self.check_rename_column(schema, name, to)
++            case _:
++                panic(f"unknown alteration {alteration!r}")
++
++        # Views are planned against the current definition of their tables.
++        from toydb.sql.execution.views import check_table_dependencies
++
++        check_table_dependencies(self, schema.name)
++
++        # Write the new schema first: this fails with a serialization error
++        # if the table was concurrently changed, or in a read-only transaction.
++        self.txn.set(Key.Table(schema.name).encode(), altered.encode())
++
++        match alteration:
++            case Alteration.Add(column):
++                self.add_column(schema, altered, column)
++            case Alteration.Drop(name):
++                self.drop_column(schema, name)
++            case Alteration.Rename(name, to):
++                self.rename_column(schema, name, to)
++
++    def check_add_column(self, schema: Table, column: Column) -> Table:
++        """Checks adding a column to a table, and returns the new schema."""
++        if any(c.name == column.name for c in schema.columns):
++            raise errinput(f"column {column.name} already exists in table {schema.name}")
++        altered = Table(schema.name, schema.primary_key, [*schema.columns, column])
++        altered.validate(self)
++
++        # The existing rows get the column's default value.
++        rows = list(islice(self.scan(schema.name, None), 2))
++        if not rows:
++            return altered
++        default = column.default
++        cname = column.name
++        if default is None:
++            raise errinput(
++                f"non-empty table {schema.name} requires a default value "
++                f"for NOT NULL column {cname}"
++            )
++        if column.references is not None and default != Value.Null():
++            if not self.get(column.references, [default]):
++                raise errinput(f"reference {default} not in table {column.references}")
++        if column.unique and not default.is_undefined() and len(rows) >= 2:
++            raise errinput(f"value {default} already in unique column {cname}")
++        return altered
++
++    def check_drop_column(self, schema: Table, name: str) -> Table:
++        """Checks dropping a column from a table, and returns the new schema."""
++        index = self.column_index(schema, name)
++        if index == schema.primary_key:
++            raise errinput(f"can't drop primary key column {name} of table {schema.name}")
++        columns = [c for i, c in enumerate(schema.columns) if i != index]
++        primary_key = schema.primary_key - (1 if index < schema.primary_key else 0)
++        return Table(schema.name, primary_key, columns)
++
++    def check_rename_column(self, schema: Table, name: str, to: str) -> Table:
++        """Checks renaming a column of a table, and returns the new schema."""
++        index = self.column_index(schema, name)
++        if any(c.name == to for c in schema.columns):
++            raise errinput(f"column {to} already exists in table {schema.name}")
++        if not to:
++            raise errinput("column name can't be empty")
++        columns = list(schema.columns)
++        columns[index] = replace(columns[index], name=to)
++        return Table(schema.name, schema.primary_key, columns)
++
++    @staticmethod
++    def column_index(schema: Table, name: str) -> int:
++        """Returns the index of a table column, or errors if it doesn't exist."""
++        for i, column in enumerate(schema.columns):
++            if column.name == name:
++                return i
++        raise errinput(f"unknown column {name} in table {schema.name}")
++
++    def add_column(self, schema: Table, altered: Table, column: Column) -> None:
++        """Gives the existing rows the new column's default value, and
++        indexes it."""
++        default = column.default
++        ids: BTreeSet[Value] = BTreeSet()
++        for row in list(self.scan(schema.name, None)):
++            assert default is not None
++            id = row[schema.primary_key]
++            ids.insert(id)
++            row.append(default)
++            self.txn.set(Key.Row(schema.name, id).encode(), bincode.serialize(row, ROW))
++        if column.index and default is not None and not ids.is_empty():
++            self.txn.set(
++                Key.Index(schema.name, column.name, default).encode(),
++                bincode.serialize(list(ids), INDEX),
++            )
++
++    def drop_column(self, schema: Table, name: str) -> None:
++        """Removes a column's values and index entries."""
++        index = self.column_index(schema, name)
++        for row in list(self.scan(schema.name, None)):
++            id = row[schema.primary_key]
++            del row[index]
++            self.txn.set(Key.Row(schema.name, id).encode(), bincode.serialize(row, ROW))
++        if schema.columns[index].index:
++            prefix = KeyPrefix.Index(schema.name, name).encode()
++            for key, _ in list(self.txn.scan_prefix(prefix)):
++                self.txn.delete(key)
++        self.update_statistics(schema.name, lambda columns: columns.pop(name, None))
++
++    def rename_column(self, schema: Table, name: str, to: str) -> None:
++        """Moves a column's index entries and statistics to its new name."""
++        index = self.column_index(schema, name)
++        if schema.columns[index].index:
++            prefix = KeyPrefix.Index(schema.name, name).encode()
++            for key, value in list(self.txn.scan_prefix(prefix)):
++                match Key.decode(key):
++                    case Key.Index(table, _, v):
++                        self.txn.delete(key)
++                        self.txn.set(Key.Index(table, to, v).encode(), value)
++                    case other:
++                        panic(f"unexpected index key {other!r}")
++
++        def rename(columns: dict) -> None:
++            if name in columns:
++                columns[to] = columns.pop(name)
++
++        self.update_statistics(schema.name, rename)
++
++    def update_statistics(self, table: str, f) -> None:
++        """Changes the column statistics of a table, if it was analyzed."""
++        if (statistics := self.get_statistics(table)) is None:
++            return
++        f(statistics.columns)
++        statistics.columns = dict(sorted(statistics.columns.items()))
++        self.txn.set(Key.Statistics(table).encode(), statistics.encode())
++
+     def get_table(self, table: str) -> Table | None:
+         encoded = self.txn.get(Key.Table(table).encode())
+         if encoded is None:
+diff --git a/toydb/sql/engine/raft.py b/toydb/sql/engine/raft.py
+index 6efe90a..f881163 100644
+--- a/toydb/sql/engine/raft.py
++++ b/toydb/sql/engine/raft.py
+@@ -17,7 +17,7 @@ from toydb.iter import IntoIter
+ from toydb.sql.engine import engine as sql_engine
+ from toydb.sql.engine.changes import Change
+ from toydb.sql.engine.local import Local
+-from toydb.sql.types import Expression, Row, Rows, Table, Value
++from toydb.sql.types import Alteration, Expression, Row, Rows, Table, Value
+ from toydb.sql.types.statistics import TableStatistics
+ from toydb.sql.types.view import View
+ from toydb.storage import mvcc
+@@ -291,6 +291,7 @@ class Write(encoding.Value, ABC):
+     SetStatistics: ClassVar[type["SetStatistics"]]
+     CreateView: ClassVar[type["CreateView"]]
+     DropView: ClassVar[type["DropView"]]
++    AlterTable: ClassVar[type["AlterTable"]]
+ 
+     def serialize(self, serializer: Serializer) -> None:
+         match self:
+@@ -340,14 +341,19 @@ class Write(encoding.Value, ABC):
+                 txn.serialize(serializer)
+                 serializer.serialize_str(view)
+                 serializer.serialize_bool(if_exists)
++            case AlterTable(txn, table, alteration):
++                serializer.serialize_struct_variant(11)
++                txn.serialize(serializer)
++                serializer.serialize_str(table)
++                alteration.serialize(serializer)
+             case _:
+                 panic(f"unknown write {self!r}")
+ 
+     @classmethod
+     def deserialize(cls, deserializer: Deserializer) -> "Write":
+         index = deserializer.deserialize_enum()
+-        if index > 10:
+-            raise deserializer.invalid_variant(index, 11)
++        if index > 11:
++            raise deserializer.invalid_variant(index, 12)
+         if index == 0:
+             return Begin()
+         if index > 2:
+@@ -392,12 +398,18 @@ class Write(encoding.Value, ABC):
+                 )
+             case 9:
+                 return CreateView(txn=txn, view=View.deserialize(deserializer))
+-            case _:
++            case 10:
+                 return DropView(
+                     txn=txn,
+                     view=deserializer.deserialize_str(),
+                     if_exists=deserializer.deserialize_bool(),
+                 )
++            case _:
++                return AlterTable(
++                    txn=txn,
++                    table=deserializer.deserialize_str(),
++                    alteration=Alteration.deserialize(deserializer),
++                )
+ 
+ 
+ @dataclass(frozen=True)
+@@ -469,6 +481,13 @@ class DropView(Write):
+     if_exists: bool
+ 
+ 
++@dataclass(frozen=True)
++class AlterTable(Write):
++    txn: mvcc.TransactionState
++    table: str
++    alteration: Alteration
++
++
+ Write.Begin = Begin
+ Write.Commit = Commit
+ Write.Rollback = Rollback
+@@ -480,6 +499,7 @@ Write.DropTable = DropTable
+ Write.SetStatistics = SetStatistics
+ Write.CreateView = CreateView
+ Write.DropView = DropView
++Write.AlterTable = AlterTable
+ 
+ 
+ @dataclass
+@@ -650,6 +670,10 @@ class Transaction(sql_engine.Transaction):
+         write = Write.DropTable(txn=self._state, table=table, if_exists=if_exists)
+         return self.raft.write(write, serde.Bool)
+ 
++    def alter_table(self, table: str, alteration: Alteration) -> None:
++        write = Write.AlterTable(txn=self._state, table=table, alteration=alteration)
++        self.raft.write(write, serde.Unit)
++
+     def get_table(self, table: str) -> Table | None:
+         return self.raft.read(Read.GetTable(txn=self._state, table=table), serde.Option(Table))
+ 
+@@ -730,6 +754,9 @@ class State(raft.State, Generic[E]):
+             case Write.SetStatistics(txn, table, statistics):
+                 self.local.resume(txn).set_statistics(table, statistics)
+                 return bincode.serialize(None, serde.Unit)
++            case Write.AlterTable(txn, table, alteration):
++                self.local.resume(txn).alter_table(table, alteration)
++                return bincode.serialize(None, serde.Unit)
+             case Write.CreateView(txn, view):
+                 return bincode.serialize(self.local.resume(txn).create_view(view), serde.Unit)
+             case Write.DropView(txn, view, if_exists):
+diff --git a/toydb/sql/execution/digest.py b/toydb/sql/execution/digest.py
+index de13352..c6c0afe 100644
+--- a/toydb/sql/execution/digest.py
++++ b/toydb/sql/execution/digest.py
+@@ -54,6 +54,9 @@ def digest(statement: ast.Statement) -> str:
+         case ast.Statement.DropTable(name, if_exists):
+             return f"DROP TABLE {'IF EXISTS ' if if_exists else ''}{format_ident(name)}"
+ 
++        case ast.Statement.AlterTable(table, action):
++            return f"ALTER TABLE {format_ident(table)} {format_alter_action(action)}"
++
+         case ast.Statement.Delete(table, where):
+             return f"DELETE FROM {format_ident(table)}{format_where(where)}"
+         case ast.Statement.Insert(table, columns, values):
+@@ -125,6 +128,19 @@ def digest(statement: ast.Statement) -> str:
+             panic(f"unknown statement {statement!r}")
+ 
+ 
++def format_alter_action(action: ast.AlterAction) -> str:
++    """Formats an ALTER TABLE action."""
++    match action:
++        case ast.AlterAction.Add(column):
++            return f"ADD COLUMN {format_column(column)}"
++        case ast.AlterAction.Drop(column):
++            return f"DROP COLUMN {format_ident(column)}"
++        case ast.AlterAction.Rename(column, to):
++            return f"RENAME COLUMN {format_ident(column)} TO {format_ident(to)}"
++        case _:
++            panic(f"unknown alter action {action!r}")
++
++
+ def format_column(column: ast.Column) -> str:
+     """Formats a CREATE TABLE column definition, with constraints in a fixed
+     order regardless of how they were written."""
+diff --git a/toydb/sql/execution/executor.py b/toydb/sql/execution/executor.py
+index 00e510a..0e818cb 100644
+--- a/toydb/sql/execution/executor.py
++++ b/toydb/sql/execution/executor.py
+@@ -72,6 +72,11 @@ class Executor:
+                 existed = self.txn.drop_table(name, if_exists)
+                 return ExecutionResult.DropTable(name, existed)
+ 
++            # ALTER TABLE
++            case Plan.AlterTable(table, alteration):
++                self.txn.alter_table(table, alteration)
++                return ExecutionResult.AlterTable(table)
++
+             # DELETE
+             case Plan.Delete(table_name, primary_key, source_node):
+                 source = self.execute_node(source_node)
+@@ -307,6 +312,7 @@ class ExecutionResult(ABC):
+ 
+     CreateTable: ClassVar[type["CreateTable"]]
+     DropTable: ClassVar[type["DropTable"]]
++    AlterTable: ClassVar[type["AlterTable"]]
+     Delete: ClassVar[type["Delete"]]
+     Insert: ClassVar[type["Insert"]]
+     Update: ClassVar[type["Update"]]
+@@ -324,6 +330,11 @@ class DropTable(ExecutionResult):
+     existed: bool
+ 
+ 
++@dataclass
++class AlterTable(ExecutionResult):
++    name: str
++
++
+ @dataclass
+ class Delete(ExecutionResult):
+     count: int
+@@ -347,6 +358,7 @@ class Select(ExecutionResult):
+ 
+ ExecutionResult.CreateTable = CreateTable
+ ExecutionResult.DropTable = DropTable
++ExecutionResult.AlterTable = AlterTable
+ ExecutionResult.Delete = Delete
+ ExecutionResult.Insert = Insert
+ ExecutionResult.Update = Update
+diff --git a/toydb/sql/execution/json.py b/toydb/sql/execution/json.py
+index 31fb7a4..c7c31a6 100644
+--- a/toydb/sql/execution/json.py
++++ b/toydb/sql/execution/json.py
+@@ -51,6 +51,8 @@ def result_to_json(result: StatementResult) -> JSON:
+             return {"result": "create_table", "table": name}
+         case StatementResult.DropTable(name, existed):
+             return {"result": "drop_table", "table": name, "existed": existed}
++        case StatementResult.AlterTable(name):
++            return {"result": "alter_table", "table": name}
+         case StatementResult.Delete(count):
+             return {"result": "delete", "count": count}
+         case StatementResult.Insert(count):
+@@ -115,6 +117,8 @@ def plan_to_json(plan: Plan) -> JSON:
+             return {"statement": "create_table", "table": schema.name}
+         case Plan.DropTable(name=name):
+             return {"statement": "drop_table", "table": name}
++        case Plan.AlterTable(table=table):
++            return {"statement": "alter_table", "table": table}
+         case _:
+             panic(f"unknown plan {plan!r}")
+ 
+diff --git a/toydb/sql/execution/lint.py b/toydb/sql/execution/lint.py
+index e6fcf92..2727d6c 100644
+--- a/toydb/sql/execution/lint.py
++++ b/toydb/sql/execution/lint.py
+@@ -126,6 +126,11 @@ class Linter:
+                 for column in columns:
+                     if column.default is not None:
+                         self.lint_expression(column.default, scope)
++            case ast.Statement.AlterTable(action=ast.AlterAction.Add(column=column)):
++                if column.default is not None:
++                    self.lint_expression(column.default, Scope([], types))
++            case ast.Statement.AlterTable():
++                pass
+             case ast.Statement.Delete(table, where):
+                 if where is None:
+                     self.warn(
+diff --git a/toydb/sql/execution/prepared.py b/toydb/sql/execution/prepared.py
+index 2415b0b..5645ff1 100644
+--- a/toydb/sql/execution/prepared.py
++++ b/toydb/sql/execution/prepared.py
+@@ -20,7 +20,7 @@ from toydb.sql.parser import ast
+ from toydb.sql.parser.format import format_one_line
+ from toydb.sql.planner import Plan
+ from toydb.sql.planner.planner import Planner
+-from toydb.sql.types import DataType, Label, Row, Table, Value
++from toydb.sql.types import Alteration, DataType, Label, Row, Table, Value
+ from toydb.sql.types.statistics import TableStatistics
+ from toydb.sql.types.view import View
+ 
+@@ -163,6 +163,9 @@ class RecordingCatalog(Catalog):
+     def drop_table(self, table: str, if_exists: bool) -> bool:
+         return self.catalog.drop_table(table, if_exists)
+ 
++    def alter_table(self, table: str, alteration: Alteration) -> None:
++        self.catalog.alter_table(table, alteration)
++
+     def get_table(self, table: str) -> Table | None:
+         schema = self.catalog.get_table(table)
+         self.tables[table] = schema
+diff --git a/toydb/sql/execution/session.py b/toydb/sql/execution/session.py
+index 72d745e..53c5962 100644
+--- a/toydb/sql/execution/session.py
++++ b/toydb/sql/execution/session.py
+@@ -284,6 +284,7 @@ class Session(Generic[T]):
+             case (
+                 ast.Statement.CreateTable()
+                 | ast.Statement.DropTable()
++                | ast.Statement.AlterTable()
+                 | ast.Statement.Delete()
+                 | ast.Statement.Insert()
+                 | ast.Statement.Update()
+@@ -395,6 +396,7 @@ class StatementResult(encoding.Value, ABC):
+     DropView: ClassVar[type["DropView"]]
+     Prepare: ClassVar[type["Prepare"]]
+     Deallocate: ClassVar[type["Deallocate"]]
++    AlterTable: ClassVar[type["AlterTable"]]
+ 
+     @staticmethod
+     def try_from(result: ExecutionResult) -> "StatementResult":
+@@ -404,6 +406,8 @@ class StatementResult(encoding.Value, ABC):
+                 return CreateTable(name)
+             case ExecutionResult.DropTable(name, existed):
+                 return DropTable(name, existed)
++            case ExecutionResult.AlterTable(name):
++                return AlterTable(name)
+             case ExecutionResult.Delete(count):
+                 return Delete(count)
+             case ExecutionResult.Insert(count):
+@@ -523,6 +527,9 @@ class StatementResult(encoding.Value, ABC):
+             case Deallocate(name):
+                 serializer.serialize_struct_variant(16)
+                 serializer.serialize_str(name)
++            case AlterTable(name):
++                serializer.serialize_struct_variant(17)
++                serializer.serialize_str(name)
+             case _:
+                 panic(f"unknown statement result {self!r}")
+ 
+@@ -564,8 +571,10 @@ class StatementResult(encoding.Value, ABC):
+                 return Prepare(deserializer.deserialize_str())
+             case 16:
+                 return Deallocate(deserializer.deserialize_str())
++            case 17:
++                return AlterTable(deserializer.deserialize_str())
+             case index:
+-                raise deserializer.invalid_variant(index, 17)
++                raise deserializer.invalid_variant(index, 18)
+ 
+ 
+ @dataclass
+@@ -670,6 +679,11 @@ class Deallocate(StatementResult):
+     name: str
+ 
+ 
++@dataclass
++class AlterTable(StatementResult):
++    name: str
++
++
+ StatementResult.Begin = Begin
+ StatementResult.Commit = Commit
+ StatementResult.Rollback = Rollback
+@@ -687,6 +701,7 @@ StatementResult.CreateView = CreateView
+ StatementResult.DropView = DropView
+ StatementResult.Prepare = Prepare
+ StatementResult.Deallocate = Deallocate
++StatementResult.AlterTable = AlterTable
+ 
+ COLUMNS: serde.Serde[list[Label]] = serde.Vec(Label)
+ """The encoding of the result columns, a `Vec<Label>`."""
+diff --git a/toydb/sql/parser/ast.py b/toydb/sql/parser/ast.py
+index d70c9b9..e84ffc7 100644
+--- a/toydb/sql/parser/ast.py
++++ b/toydb/sql/parser/ast.py
+@@ -28,6 +28,7 @@ class Statement(ABC):
+     Explain: ClassVar[type["Explain"]]
+     CreateTable: ClassVar[type["CreateTable"]]
+     DropTable: ClassVar[type["DropTable"]]
++    AlterTable: ClassVar[type["AlterTable"]]
+     Delete: ClassVar[type["Delete"]]
+     Insert: ClassVar[type["Insert"]]
+     Update: ClassVar[type["Update"]]
+@@ -70,6 +71,10 @@ class Statement(ABC):
+                 return query.expressions()
+             case CreateTable(columns=columns):
+                 return [column.default for column in columns if column.default is not None]
++            case AlterTable(action=AlterAction.Add(column=column)):
++                return [column.default] if column.default is not None else []
++            case AlterTable():
++                return []
+             case Delete(where=where):
+                 return [where] if where is not None else []
+             case Insert(values=values):
+@@ -170,6 +175,54 @@ class DropTable(Statement):
+     """IF EXISTS: if true, don't error if the table doesn't exist."""
+ 
+ 
++@dataclass(repr=False)
++class AlterTable(Statement):
++    """ALTER TABLE: adds, drops or renames a column of a table."""
++
++    table: str
++    """The table to alter."""
++    action: "AlterAction"
++    """The change to make."""
++
++
++class AlterAction(ABC):
++    """An ALTER TABLE action."""
++
++    Add: ClassVar[type["AddColumn"]]
++    Drop: ClassVar[type["DropColumn"]]
++    Rename: ClassVar[type["RenameColumn"]]
++
++    def __repr__(self) -> str:
++        return debug(self)
++
++
++@dataclass(repr=False)
++class AddColumn(AlterAction):
++    """ADD COLUMN: adds a column, with a CREATE TABLE column definition."""
++
++    column: "Column"
++
++
++@dataclass(repr=False)
++class DropColumn(AlterAction):
++    """DROP COLUMN: drops the named column."""
++
++    column: str
++
++
++@dataclass(repr=False)
++class RenameColumn(AlterAction):
++    """RENAME COLUMN: renames a column."""
++
++    column: str
++    to: str
++
++
++AlterAction.Add = AddColumn
++AlterAction.Drop = DropColumn
++AlterAction.Rename = RenameColumn
++
++
+ @dataclass(repr=False)
+ class Delete(Statement):
+     """DELETE: deletes rows from a table."""
+@@ -402,6 +455,7 @@ Statement.Rollback = Rollback
+ Statement.Explain = Explain
+ Statement.CreateTable = CreateTable
+ Statement.DropTable = DropTable
++Statement.AlterTable = AlterTable
+ Statement.Delete = Delete
+ Statement.Insert = Insert
+ Statement.Update = Update
+diff --git a/toydb/sql/parser/format.py b/toydb/sql/parser/format.py
+index df5c512..a018d13 100644
+--- a/toydb/sql/parser/format.py
++++ b/toydb/sql/parser/format.py
+@@ -57,6 +57,9 @@ def format_statement(statement: ast.Statement) -> list[str]:
+         case ast.Statement.DropTable(name, if_exists):
+             return [f"DROP TABLE {'IF EXISTS ' if if_exists else ''}{format_name(name)}"]
+ 
++        case ast.Statement.AlterTable(table, action):
++            return [f"ALTER TABLE {format_name(table)} {format_alter_action(action)}"]
++
+         case ast.Statement.Delete(table, where):
+             return [f"DELETE FROM {format_name(table)}", *format_where(where)]
+         case ast.Statement.Insert(table, columns, values):
+@@ -145,6 +148,19 @@ def format_list(items: list[str]) -> list[str]:
+     return [f"{INDENT}{item}{',' if i < len(items) - 1 else ''}" for i, item in enumerate(items)]
+ 
+ 
++def format_alter_action(action: ast.AlterAction) -> str:
++    """Formats an ALTER TABLE action."""
++    match action:
++        case ast.AlterAction.Add(column):
++            return f"ADD COLUMN {format_column(column)}"
++        case ast.AlterAction.Drop(column):
++            return f"DROP COLUMN {format_name(column)}"
++        case ast.AlterAction.Rename(column, to):
++            return f"RENAME COLUMN {format_name(column)} TO {format_name(to)}"
++        case _:
++            raise AssertionError(f"unknown alter action {action!r}")
++
++
+ def format_column(column: ast.Column) -> str:
+     """Formats a CREATE TABLE column definition."""
+     output = f"{format_name(column.name)} {column.datatype}"
+diff --git a/toydb/sql/parser/lexer.py b/toydb/sql/parser/lexer.py
+index a79656b..365da72 100644
+--- a/toydb/sql/parser/lexer.py
++++ b/toydb/sql/parser/lexer.py
+@@ -292,6 +292,8 @@ class Keyword(enum.Enum):
+     The Rust `Keyword::True` and `Keyword::False` are named `True_` and
+     `False_`, since they are reserved words in Python."""
+ 
++    Add = "add"
++    Alter = "alter"
+     Analyze = "analyze"
+     And = "and"
+     As = "as"
+@@ -301,6 +303,7 @@ class Keyword(enum.Enum):
+     Boolean = "boolean"
+     By = "by"
+     Changes = "changes"
++    Column = "column"
+     Commit = "commit"
+     Create = "create"
+     Cross = "cross"
+@@ -355,6 +358,7 @@ class Keyword(enum.Enum):
+     Primary = "primary"
+     Read = "read"
+     References = "references"
++    Rename = "rename"
+     Right = "right"
+     Rollback = "rollback"
+     Select = "select"
+@@ -369,6 +373,7 @@ class Keyword(enum.Enum):
+     Table = "table"
+     Text = "text"
+     Time = "time"
++    To = "to"
+     Transaction = "transaction"
+     True_ = "true"
+     Unique = "unique"
+diff --git a/toydb/sql/parser/parser.py b/toydb/sql/parser/parser.py
+index b0bf9c3..99d3b09 100644
+--- a/toydb/sql/parser/parser.py
++++ b/toydb/sql/parser/parser.py
+@@ -192,6 +192,8 @@ class Parser:
+                 return self.parse_create()
+             case Token.Keyword(Keyword.Drop):
+                 return self.parse_drop()
++            case Token.Keyword(Keyword.Alter):
++                return self.parse_alter()
+ 
+             case Token.Keyword(Keyword.Delete):
+                 return self.parse_delete()
+@@ -376,6 +378,28 @@ class Parser:
+             return ast.Statement.DropView(name=name, if_exists=if_exists)
+         return ast.Statement.DropTable(name=name, if_exists=if_exists)
+ 
++    def parse_alter(self) -> ast.Statement:
++        """Parses an ALTER TABLE statement."""
++        self.expect(Keyword.Alter)
++        self.expect(Keyword.Table)
++        table = self.next_ident()
++        action: ast.AlterAction
++        match self.next():
++            case Token.Keyword(Keyword.Add):
++                self.skip(Keyword.Column)
++                action = ast.AlterAction.Add(self.parse_create_table_column())
++            case Token.Keyword(Keyword.Drop):
++                self.skip(Keyword.Column)
++                action = ast.AlterAction.Drop(self.next_ident())
++            case Token.Keyword(Keyword.Rename):
++                self.skip(Keyword.Column)
++                column = self.next_ident()
++                self.expect(Keyword.To)
++                action = ast.AlterAction.Rename(column, self.next_ident())
++            case token:
++                raise errinput(f"unexpected token {token}")
++        return ast.Statement.AlterTable(table=table, action=action)
++
+     def parse_delete(self) -> ast.Statement:
+         """Parses a DELETE statement."""
+         self.expect(Keyword.Delete)
+diff --git a/toydb/sql/planner/describe.py b/toydb/sql/planner/describe.py
+index 38d9f64..6a93a23 100644
+--- a/toydb/sql/planner/describe.py
++++ b/toydb/sql/planner/describe.py
+@@ -65,7 +65,14 @@ def describe(plan: Plan) -> list[ColumnDescription]:
+                         name = str(label)
+                 descriptions.append(ColumnDescription(name, *describe_column(root, index)))
+             return descriptions
+-        case Plan.CreateTable() | Plan.DropTable() | Plan.Delete() | Plan.Insert() | Plan.Update():
++        case (
++            Plan.CreateTable()
++            | Plan.DropTable()
++            | Plan.AlterTable()
++            | Plan.Delete()
++            | Plan.Insert()
++            | Plan.Update()
++        ):
+             return []
+         case _:
+             panic(f"unknown plan {plan!r}")
+diff --git a/toydb/sql/planner/estimate.py b/toydb/sql/planner/estimate.py
+index c369eaf..fce1e00 100644
+--- a/toydb/sql/planner/estimate.py
++++ b/toydb/sql/planner/estimate.py
+@@ -65,7 +65,7 @@ class Estimator:
+             ):
+                 lines.append(0.0)
+                 lines[0] = self.estimate_node(source, lines)
+-            case Plan.CreateTable() | Plan.DropTable():
++            case Plan.CreateTable() | Plan.DropTable() | Plan.AlterTable():
+                 lines.append(0.0)
+             case _:
+                 panic(f"unknown plan {plan!r}")
+diff --git a/toydb/sql/planner/plan.py b/toydb/sql/planner/plan.py
+index ff45a53..8facefd 100644
+--- a/toydb/sql/planner/plan.py
++++ b/toydb/sql/planner/plan.py
+@@ -13,7 +13,7 @@ from toydb.encoding import serde
+ from toydb.encoding.serde import Deserializer, Serializer
+ from toydb.error import panic
+ from toydb.sql.parser import ast
+-from toydb.sql.types import Expression, Label, Table, Value
++from toydb.sql.types import Alteration, Expression, Label, Table, Value
+ 
+ if TYPE_CHECKING:
+     from toydb.sql.engine import Catalog, Transaction
+@@ -55,6 +55,7 @@ class Plan(ABC):
+ 
+     CreateTable: ClassVar[type["CreateTable"]]
+     DropTable: ClassVar[type["DropTable"]]
++    AlterTable: ClassVar[type["AlterTable"]]
+     Delete: ClassVar[type["Delete"]]
+     Insert: ClassVar[type["Insert"]]
+     Update: ClassVar[type["Update"]]
+@@ -83,7 +84,7 @@ class Plan(ABC):
+             return node
+ 
+         match self:
+-            case CreateTable() | DropTable():
++            case CreateTable() | DropTable() | AlterTable():
+                 return self
+             case Delete(source=source) | Insert(source=source) | Update(source=source):
+                 return replace(self, source=optimize(source))
+@@ -99,6 +100,8 @@ class Plan(ABC):
+                 return f"CreateTable: {schema.name}"
+             case DropTable(name=table):
+                 return f"DropTable: {table}"
++            case AlterTable(table=table):
++                return f"AlterTable: {table}"
+             case Delete(table=table, source=source):
+                 return f"Delete: {table}" + source.format("", False, True)
+             case Insert(table=table, source=source):
+@@ -142,6 +145,10 @@ class Plan(ABC):
+             case Select(root):
+                 serializer.serialize_newtype_variant(5)
+                 root.serialize(serializer)
++            case AlterTable(table, alteration):
++                serializer.serialize_struct_variant(6)
++                serializer.serialize_str(table)
++                alteration.serialize(serializer)
+             case _:
+                 panic(f"unknown plan {self!r}")
+ 
+@@ -177,8 +184,13 @@ class Plan(ABC):
+                 )
+             case 5:
+                 return Select(Node.deserialize(deserializer))
++            case 6:
++                return AlterTable(
++                    table=deserializer.deserialize_str(),
++                    alteration=Alteration.deserialize(deserializer),
++                )
+             case index:
+-                raise deserializer.invalid_variant(index, 6)
++                raise deserializer.invalid_variant(index, 7)
+ 
+ 
+ @dataclass(frozen=True)
+@@ -198,6 +210,15 @@ class DropTable(Plan):
+     if_exists: bool
+ 
+ 
++@dataclass(frozen=True)
++class AlterTable(Plan):
++    """An ALTER TABLE plan. Adds, drops or renames a column of the given table.
++    Errors if the table or column does not exist, or the change is invalid."""
++
++    table: str
++    alteration: Alteration
++
++
+ @dataclass(frozen=True)
+ class Delete(Plan):
+     """A DELETE plan. Deletes rows in table that match the rows from source.
+@@ -244,6 +265,7 @@ class Select(Plan):
+ 
+ Plan.CreateTable = CreateTable
+ Plan.DropTable = DropTable
++Plan.AlterTable = AlterTable
+ Plan.Delete = Delete
+ Plan.Insert = Insert
+ Plan.Update = Update
+diff --git a/toydb/sql/planner/planner.py b/toydb/sql/planner/planner.py
+index 7b55fb2..4a6ff84 100644
+--- a/toydb/sql/planner/planner.py
++++ b/toydb/sql/planner/planner.py
+@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
+ from toydb.error import Error, errdata, errinput, panic
+ from toydb.sql.parser import Parser, ast
+ from toydb.sql.planner.plan import Aggregate, Direction, Node, Plan, invert_remap
+-from toydb.sql.types import Column, Expression, Label, Table, Value
++from toydb.sql.types import Alteration, Column, Expression, Label, Table, Value
+ from toydb.sql.types.view import View
+ 
+ if TYPE_CHECKING:
+@@ -39,6 +39,8 @@ class Planner:
+                 return self.build_create_table(name, columns)
+             case ast.Statement.DropTable(name, if_exists):
+                 return self.build_drop_table(name, if_exists)
++            case ast.Statement.AlterTable(table, action):
++                return self.build_alter_table(table, action)
+ 
+             case ast.Statement.Delete(table, where):
+                 return self.build_delete(table, where)
+@@ -103,6 +105,9 @@ class Planner:
+             case ast.Statement.CreateTable(columns=columns):
+                 columns = [replace(column, default=xform(column.default)) for column in columns]
+                 return replace(statement, columns=columns)
++            case ast.Statement.AlterTable(action=ast.AlterAction.Add(column=column)):
++                column = replace(column, default=xform(column.default))
++                return replace(statement, action=ast.AlterAction.Add(column))
+             case ast.Statement.Delete(where=where):
+                 return replace(statement, where=xform(where))
+             case ast.Statement.Insert(values=values):
+@@ -135,30 +140,51 @@ class Planner:
+         if sum(1 for c in columns if c.primary_key) > 1:
+             raise errinput(f"multiple primary keys for table {name}")
+ 
+-        def build_column(c: ast.Column) -> Column:
+-            nullable = c.nullable if c.nullable is not None else not c.primary_key
+-            default: Value | None
+-            if c.default is not None:
+-                default = self.build_constant_value(c.default)
+-            elif nullable:
+-                default = Value.Null()
+-            else:
+-                default = None
+-            return Column(
+-                name=c.name,
+-                datatype=c.datatype,
+-                nullable=nullable,
+-                default=default,
+-                unique=c.unique or c.primary_key,
+-                index=(c.index or c.unique or c.references is not None) and not c.primary_key,
+-                references=c.references,
+-            )
+-
+         schema = Table(
+-            name=name, primary_key=primary_key, columns=[build_column(c) for c in columns]
++            name=name, primary_key=primary_key, columns=[self.build_column(c) for c in columns]
+         )
+         return Plan.CreateTable(schema=schema)
+ 
++    def build_column(self, c: ast.Column) -> Column:
++        """Builds a table column from a column definition."""
++        nullable = c.nullable if c.nullable is not None else not c.primary_key
++        default: Value | None
++        if c.default is not None:
++            default = self.build_constant_value(c.default)
++        elif nullable:
++            default = Value.Null()
++        else:
++            default = None
++        return Column(
++            name=c.name,
++            datatype=c.datatype,
++            nullable=nullable,
++            default=default,
++            unique=c.unique or c.primary_key,
++            index=(c.index or c.unique or c.references is not None) and not c.primary_key,
++            references=c.references,
++        )
++
++    def build_alter_table(self, name: str, action: ast.AlterAction) -> Plan:
++        """Builds an ALTER TABLE plan. The other checks happen during
++        execution, in Catalog.alter_table()."""
++        table = self.catalog.must_get_table(name)
++        alteration: Alteration
++        match action:
++            case ast.AlterAction.Add(column):
++                if column.primary_key:
++                    raise errinput(
++                        f"can't add primary key column {column.name} to table {table.name}"
++                    )
++                alteration = Alteration.Add(self.build_column(column))
++            case ast.AlterAction.Drop(column):
++                alteration = Alteration.Drop(column)
++            case ast.AlterAction.Rename(column, to):
++                alteration = Alteration.Rename(column, to)
++            case _:
++                panic(f"unknown alter action {action!r}")
++        return Plan.AlterTable(table=table.name, alteration=alteration)
++
+     def build_drop_table(self, name: str, if_exists: bool) -> Plan:
+         """Builds a DROP TABLE plan."""
+         return Plan.DropTable(name=name, if_exists=if_exists)
+diff --git a/toydb/sql/types/__init__.py b/toydb/sql/types/__init__.py
+index 5661580..0d895d5 100644
+--- a/toydb/sql/types/__init__.py
++++ b/toydb/sql/types/__init__.py
+@@ -4,10 +4,11 @@ Mirrors `src/sql/types/mod.rs`.
+ """
+ 
+ from toydb.sql.types.expression import Expression
+-from toydb.sql.types.schema import Column, Table
++from toydb.sql.types.schema import Alteration, Column, Table
+ from toydb.sql.types.value import DataType, Label, Row, RowIterator, Rows, Value
+ 
+ __all__ = [
++    "Alteration",
+     "Column",
+     "DataType",
+     "Expression",
+diff --git a/toydb/sql/types/schema.py b/toydb/sql/types/schema.py
+index d3af862..f7fe778 100644
+--- a/toydb/sql/types/schema.py
++++ b/toydb/sql/types/schema.py
+@@ -72,8 +72,8 @@ class Column:
+ class Table(encoding.Value):
+     """A table schema, which specifies its data structure and constraints.
+ 
+-    Tables can't change after they are created. There is no ALTER TABLE nor
+-    CREATE/DROP INDEX, only CREATE TABLE and DROP TABLE.
++    The columns of a table can be changed with ALTER TABLE (see `Alteration`).
++    There is no CREATE/DROP INDEX.
+     """
+ 
+     name: str
+@@ -237,3 +237,89 @@ class Table(encoding.Value):
+                     index.remove(id)  # ignore existing version of this row
+                 if not index.is_empty():
+                     raise errinput(f"value {value} already in unique column {cname}")
++
++
++class Alteration(encoding.Value):
++    """An ALTER TABLE change of a table's columns: adding, dropping or
++    renaming one column."""
++
++    Add: "type[AddColumn]"
++    Drop: "type[DropColumn]"
++    Rename: "type[RenameColumn]"
++
++    def __str__(self) -> str:
++        """Formats the alteration as the ALTER TABLE action."""
++        match self:
++            case AddColumn(column):
++                output = f"ADD COLUMN {format_ident(column.name)} {column.datatype}"
++                if not column.nullable:
++                    output += " NOT NULL"
++                if column.default is not None:
++                    output += f" DEFAULT {column.default}"
++                if column.unique:
++                    output += " UNIQUE"
++                if column.index:
++                    output += " INDEX"
++                if column.references is not None:
++                    output += f" REFERENCES {column.references}"
++                return output
++            case DropColumn(column):
++                return f"DROP COLUMN {format_ident(column)}"
++            case RenameColumn(column, to):
++                return f"RENAME COLUMN {format_ident(column)} TO {format_ident(to)}"
++            case _:
++                raise AssertionError(f"unknown alteration {self!r}")
++
++    def serialize(self, serializer: Serializer) -> None:
++        match self:
++            case AddColumn(column):
++                serializer.serialize_newtype_variant(0)
++                column.serialize(serializer)
++            case DropColumn(column):
++                serializer.serialize_newtype_variant(1)
++                serializer.serialize_str(column)
++            case RenameColumn(column, to):
++                serializer.serialize_tuple_variant(2)
++                serializer.serialize_str(column)
++                serializer.serialize_str(to)
++            case _:
++                raise AssertionError(f"unknown alteration {self!r}")
++
++    @classmethod
++    def deserialize(cls, deserializer: Deserializer) -> "Alteration":
++        match deserializer.deserialize_enum():
++            case 0:
++                return AddColumn(Column.deserialize(deserializer))
++            case 1:
++                return DropColumn(deserializer.deserialize_str())
++            case 2:
++                return RenameColumn(deserializer.deserialize_str(), deserializer.deserialize_str())
++            case index:
++                raise deserializer.invalid_variant(index, 3)
++
++
++@dataclass
++class AddColumn(Alteration):
++    """Adds a column as the last column of the table."""
++
++    column: Column
++
++
++@dataclass
++class DropColumn(Alteration):
++    """Drops the named column."""
++
++    column: str
++
++
++@dataclass
++class RenameColumn(Alteration):
++    """Renames a column."""
++
++    column: str
++    to: str
++
++
++Alteration.Add = AddColumn
++Alteration.Drop = DropColumn
++Alteration.Rename = RenameColumn
+diff --git a/tests/e2e/scripts/task/alter_table b/tests/e2e/scripts/task/alter_table
+new file mode 100644
+index 0000000..f8b54b2
+--- /dev/null
++++ b/tests/e2e/scripts/task/alter_table
+@@ -0,0 +1,24 @@
++cluster nodes=3
++---
++ok
++
++c1:> CREATE TABLE dept (id INT PRIMARY KEY, name STRING UNIQUE)
++c1:> INSERT INTO dept VALUES (1, 'eng')
++c1:> CREATE TABLE emp (id INT PRIMARY KEY, label STRING INDEX, d INT REFERENCES dept)
++c1:> INSERT INTO emp VALUES (10, 'a', 1), (11, 'b', 1)
++c1:> ALTER TABLE emp ADD COLUMN n INT DEFAULT 4 INDEX
++c1:> ALTER TABLE emp RENAME COLUMN label TO tag
++c1:> ALTER TABLE emp DROP COLUMN d
++c2:> SELECT * FROM emp WHERE tag = 'a'
++c3:> SELECT * FROM emp WHERE n = 4
++c3:> DELETE FROM dept WHERE id = 1
++c2:table emp
++---
++c2: 10, 'a', 4
++c3: 10, 'a', 4
++c3: 11, 'b', 4
++c2: CREATE TABLE emp (
++c2:   id INTEGER PRIMARY KEY,
++c2:   tag STRING DEFAULT NULL INDEX,
++c2:   n INTEGER DEFAULT 4 INDEX
++c2: )
+diff --git a/tests/sql/testscripts/task/alter_misc b/tests/sql/testscripts/task/alter_misc
+new file mode 100644
+index 0000000..319559d
+--- /dev/null
++++ b/tests/sql/testscripts/task/alter_misc
+@@ -0,0 +1,86 @@
++> CREATE TABLE "T" (id INT PRIMARY KEY, "V" STRING)
++---
++ok
++
++> INSERT INTO "T" VALUES (1, 'a')
++---
++ok
++
++> FORMAT ALTER TABLE "T" ADD COLUMN x INT NOT NULL DEFAULT 1 + 2 UNIQUE
++---
++ALTER TABLE "T" ADD COLUMN x INTEGER NOT NULL DEFAULT 1 + 2 UNIQUE
++
++> FORMAT ALTER TABLE "T" RENAME "V" TO "to"
++---
++ALTER TABLE "T" RENAME COLUMN "V" TO "to"
++
++> ALTER TABLE "T" ADD COLUMN x INT NOT NULL DEFAULT 1 + 2 UNIQUE
++---
++ok
++
++> ALTER TABLE "T" RENAME "V" TO "to"
++---
++ok
++
++> ALTER TABLE "T" DROP COLUMN "to"
++---
++ok
++
++schema "T"
++---
++CREATE TABLE T (
++  id INTEGER PRIMARY KEY,
++  x INTEGER NOT NULL DEFAULT 3 UNIQUE INDEX
++)
++
++> LINT ALTER TABLE "T" ADD y INT DEFAULT 1/0
++---
++'division_by_zero', 'division by zero: 1 / 0'
++
++> DESCRIBE ALTER TABLE "T" DROP x
++---
++ok
++
++> ESTIMATE ALTER TABLE "T" DROP x
++---
++'AlterTable: T', 0
++
++> PREPARE p AS ALTER TABLE "T" ADD z INT
++---
++ok
++
++> SHOW STATEMENTS
++---
++'CREATE TABLE T (id INTEGER PRIMARY KEY, V STRING)', 1, 0, 0
++'INSERT INTO T VALUES (?, ?)', 1, 0, 1
++'FORMAT ALTER TABLE T ADD COLUMN x INTEGER NOT NULL DEFAULT ? + ? UNIQUE', 1, 0, 0
++'FORMAT ALTER TABLE T RENAME COLUMN V TO \"to\"', 1, 0, 0
++'ALTER TABLE T ADD COLUMN x INTEGER NOT NULL DEFAULT ? + ? UNIQUE', 1, 0, 0
++'ALTER TABLE T RENAME COLUMN V TO \"to\"', 1, 0, 0
++'ALTER TABLE T DROP COLUMN \"to\"', 1, 0, 0
++'LINT ALTER TABLE T ADD COLUMN y INTEGER DEFAULT ? / ?', 1, 0, 1
++'DESCRIBE ALTER TABLE T DROP COLUMN x', 1, 0, 0
++'ESTIMATE ALTER TABLE T DROP COLUMN x', 1, 0, 1
++'PREPARE p AS ALTER TABLE T ADD COLUMN z INTEGER', 1, 0, 0
++
++> SHOW CHANGES
++---
++1, 'T', 'create_table', NULL, 'CREATE TABLE T (id INTEGER PRIMARY KEY, V STRING DEFAULT NULL)'
++2, 'T', 'insert', 1, '{\"id\":1,\"V\":\"a\"}'
++
++!> ALTER TABLE "T" ADD COLUMN ID STRING
++---
++Error: invalid input: column id already exists in table T
++
++> ALTER TABLE "T" ADD COLUMN "ID" STRING
++---
++ok
++
++> EXPORT AS SQL
++---
++CREATE TABLE T (
++  id INTEGER PRIMARY KEY,
++  x INTEGER NOT NULL DEFAULT 3 UNIQUE INDEX,
++  ID STRING DEFAULT NULL
++);
++INSERT INTO T VALUES (1, 3, NULL);
+diff --git a/tests/sql/testscripts/task/alter_more b/tests/sql/testscripts/task/alter_more
+new file mode 100644
+index 0000000..d7ff5c4
+--- /dev/null
++++ b/tests/sql/testscripts/task/alter_more
+@@ -0,0 +1,257 @@
++> CREATE TABLE dept (id INT PRIMARY KEY, name STRING UNIQUE)
++---
++ok
++
++> INSERT INTO dept VALUES (1, 'eng'), (2, 'ops')
++---
++ok
++
++> CREATE TABLE emp (emp_no INT PRIMARY KEY, label STRING INDEX, d INT REFERENCES dept)
++---
++ok
++
++> INSERT INTO emp VALUES (10, 'a', 1), (11, 'a', 2), (12, 'b', NULL)
++---
++ok
++
++> ALTER TABLE emp RENAME COLUMN label TO tag
++---
++ok
++
++[plan]> SELECT * FROM emp WHERE tag = 'a'
++---
++IndexLookup: emp.tag ('a')
++10, 'a', 1
++11, 'a', 2
++
++!> SELECT * FROM emp WHERE label = 'a'
++---
++Error: invalid input: unknown column label
++
++> ALTER TABLE emp ADD COLUMN dept_id INT DEFAULT 1 REFERENCES dept
++---
++ok
++
++> ALTER TABLE emp ADD c INT INDEX
++---
++ok
++
++schema emp
++---
++CREATE TABLE emp (
++  emp_no INTEGER PRIMARY KEY,
++  tag STRING DEFAULT NULL INDEX,
++  d INTEGER DEFAULT NULL INDEX REFERENCES dept,
++  dept_id INTEGER DEFAULT 1 INDEX REFERENCES dept,
++  c INTEGER DEFAULT NULL INDEX
++)
++
++[plan]> SELECT emp_no FROM emp WHERE c IS NULL
++---
++Projection: emp.emp_no
++└─ IndexLookup: emp.c (NULL)
++10
++11
++12
++
++[plan]> SELECT emp_no FROM emp WHERE dept_id = 1
++---
++Projection: emp.emp_no
++└─ IndexLookup: emp.dept_id (1)
++10
++11
++12
++
++!> DELETE FROM dept WHERE id = 1
++---
++Error: invalid input: row referenced by emp.emp_no=10
++
++> ALTER TABLE emp DROP dept_id
++---
++ok
++
++!> DELETE FROM dept WHERE id = 1
++---
++Error: invalid input: row referenced by emp.emp_no=10
++
++> ALTER TABLE emp DROP COLUMN d
++---
++ok
++
++> DELETE FROM dept WHERE id = 1
++---
++ok
++
++> ALTER TABLE emp ADD dept_id INT INDEX
++---
++ok
++
++> SELECT emp_no FROM emp WHERE dept_id = 1
++---
++ok
++
++> SELECT emp_no FROM emp WHERE dept_id IS NULL
++---
++10
++11
++12
++
++> SELECT * FROM emp
++---
++10, 'a', NULL, NULL
++11, 'a', NULL, NULL
++12, 'b', NULL, NULL
++
++!> ALTER TABLE emp DROP emp_no
++---
++Error: invalid input: can't drop primary key column emp_no of table emp
++
++> ALTER TABLE emp RENAME emp_no TO k
++---
++ok
++
++!> ALTER TABLE emp RENAME tag TO k
++---
++Error: invalid input: column k already exists in table emp
++
++!> ALTER TABLE emp RENAME tag TO TAG
++---
++Error: invalid input: column tag already exists in table emp
++
++!> ALTER TABLE emp RENAME tag TO ""
++---
++Error: invalid input: column name can't be empty
++
++!> ALTER TABLE emp ADD id INT PRIMARY KEY
++---
++Error: invalid input: can't add primary key column id to table emp
++
++!> ALTER TABLE emp ADD n INT NOT NULL
++---
++Error: invalid input: non-empty table emp requires a default value for NOT NULL column n
++
++!> ALTER TABLE emp ADD n INT UNIQUE DEFAULT 1
++---
++Error: invalid input: value 1 already in unique column n
++
++!> ALTER TABLE emp ADD n INT REFERENCES dept DEFAULT 9
++---
++Error: invalid input: reference 9 not in table dept
++
++!> ALTER TABLE emp ADD n INT DEFAULT id
++---
++Error: invalid input: expression must be constant, found column id
++
++!> ALTER TABLE emp ADD n FLOAT DEFAULT 1
++---
++Error: invalid input: invalid default type INTEGER for FLOAT column n
++
++!> ALTER TABLE emp ADD "" INT
++---
++Error: invalid input: column name can't be empty
++
++!> ALTER TABLE emp ADD n INT TO
++---
++Error: invalid input: unexpected keyword TO
++
++!> ALTER TABLE emp
++---
++Error: invalid input: unexpected end of input
++
++!> ALTER TABLE emp DROP COLUMN IF EXISTS v
++---
++Error: invalid input: expected identifier, got IF
++
++!> ALTER TABLE emp RENAME TO u
++---
++Error: invalid input: expected identifier, got TO
++
++!> ALTER TABLE nope ADD n INT
++---
++Error: invalid input: table nope does not exist
++
++!> ALTER TABLE emp DROP zzz
++---
++Error: invalid input: unknown column zzz in table emp
++
++!> ALTER TABLE emp ADD c INT
++---
++Error: invalid input: column c already exists in table emp
++
++!> ALTER emp ADD c INT
++---
++Error: invalid input: expected token TABLE, found emp
++
++!> ALTER TABLE emp ADD column INT
++---
++Error: invalid input: expected identifier, got INT
++
++!> ALTER TABLE emp ADD COLUMN c INT, ADD COLUMN d INT
++---
++Error: invalid input: unexpected token ,
++
++!> ALTER TABLE emp ADD COLUMN c BLOB
++---
++Error: invalid input: unexpected token blob
++
++!> ALTER TABLE emp MODIFY v INT
++---
++Error: invalid input: unexpected token modify
++
++!> ALTER TABLE emp RENAME COLUMN tag w
++---
++Error: invalid input: expected token TO, found w
++
++!> ALTER TABLE emp RENAME tag TO
++---
++Error: invalid input: unexpected end of input
++
++> SELECT * FROM emp
++---
++10, 'a', NULL, NULL
++11, 'a', NULL, NULL
++12, 'b', NULL, NULL
++
++!> SELECT 1 AS to
++---
++Error: invalid input: expected identifier, got TO
++
++!> CREATE TABLE add (id INT PRIMARY KEY)
++---
++Error: invalid input: expected identifier, got ADD
++
++> ALTER TABLE emp ADD COLUMN "column" INT
++---
++ok
++
++schema emp
++---
++CREATE TABLE emp (
++  k INTEGER PRIMARY KEY,
++  tag STRING DEFAULT NULL INDEX,
++  c INTEGER DEFAULT NULL INDEX,
++  dept_id INTEGER DEFAULT NULL INDEX,
++  "column" INTEGER DEFAULT NULL
++)
++
++[plan]> ALTER TABLE emp DROP c;
++---
++AlterTable: emp
++
++> EXPLAIN ALTER TABLE emp DROP c
++---
++ok
++
++schema emp
++---
++CREATE TABLE emp (
++  k INTEGER PRIMARY KEY,
++  tag STRING DEFAULT NULL INDEX,
++  dept_id INTEGER DEFAULT NULL INDEX,
++  "column" INTEGER DEFAULT NULL
++)
++
++[plan]> SELECT * FROM emp WHERE k = 11
++---
++KeyLookup: emp (11)
++11, 'a', NULL, NULL
+diff --git a/tests/sql/testscripts/task/alter_tx b/tests/sql/testscripts/task/alter_tx
+new file mode 100644
+index 0000000..e53d2b1
+--- /dev/null
++++ b/tests/sql/testscripts/task/alter_tx
+@@ -0,0 +1,291 @@
++> CREATE TABLE t (id INT PRIMARY KEY, v STRING)
++---
++ok
++
++> INSERT INTO t VALUES (1, 'a'), (2, 'b')
++---
++ok
++
++c1:> BEGIN
++---
++ok
++
++c1:> ALTER TABLE t ADD u INT INDEX DEFAULT 5
++---
++ok
++
++c1:> SELECT * FROM t
++---
++c1: 1, 'a', 5
++c1: 2, 'b', 5
++
++c2:> SELECT * FROM t
++---
++c2: 1, 'a'
++c2: 2, 'b'
++
++c2:schema t
++---
++c2: CREATE TABLE t (
++c2:   id INTEGER PRIMARY KEY,
++c2:   v STRING DEFAULT NULL
++c2: )
++
++c3:> BEGIN
++---
++ok
++
++c2:!> ALTER TABLE t DROP v
++---
++c2: Error: serialization failure, retry transaction
++
++c1:> ROLLBACK
++---
++ok
++
++c2:> SELECT * FROM t
++---
++c2: 1, 'a'
++c2: 2, 'b'
++
++c2:schema t
++---
++c2: CREATE TABLE t (
++c2:   id INTEGER PRIMARY KEY,
++c2:   v STRING DEFAULT NULL
++c2: )
++
++c1:> BEGIN
++---
++ok
++
++c1:!> ALTER TABLE t ADD u INT UNIQUE DEFAULT 7
++---
++c1: Error: invalid input: value 7 already in unique column u
++
++c1:> SELECT * FROM t
++---
++c1: 1, 'a'
++c1: 2, 'b'
++
++c1:schema t
++---
++c1: CREATE TABLE t (
++c1:   id INTEGER PRIMARY KEY,
++c1:   v STRING DEFAULT NULL
++c1: )
++
++c1:> ALTER TABLE t ADD u INT INDEX
++---
++ok
++
++c1:> INSERT INTO t VALUES (3, 'c', 8)
++---
++ok
++
++c1:> SELECT id FROM t WHERE u = 8
++---
++c1: 3
++
++c1:> SELECT id FROM t WHERE u IS NULL
++---
++c1: 1
++c1: 2
++
++c3:> SELECT * FROM t
++---
++c3: 1, 'a'
++c3: 2, 'b'
++
++c1:> COMMIT
++---
++ok
++
++c3:> SELECT * FROM t
++---
++c3: 1, 'a'
++c3: 2, 'b'
++
++c3:schema t
++---
++c3: CREATE TABLE t (
++c3:   id INTEGER PRIMARY KEY,
++c3:   v STRING DEFAULT NULL
++c3: )
++
++c3:!> ALTER TABLE t DROP u
++---
++c3: Error: invalid input: unknown column u in table t
++
++c3:> ROLLBACK
++---
++ok
++
++c3:> BEGIN READ ONLY
++---
++ok
++
++c3:!> ALTER TABLE t DROP u
++---
++c3: Error: read-only transaction
++
++c3:!> ALTER TABLE t DROP zz
++---
++c3: Error: invalid input: unknown column zz in table t
++
++c3:!> ALTER TABLE t ADD id2 INT PRIMARY KEY
++---
++c3: Error: invalid input: can't add primary key column id2 to table t
++
++c3:> ROLLBACK
++---
++ok
++
++c4:> BEGIN
++---
++ok
++
++c5:> BEGIN
++---
++ok
++
++c4:> ALTER TABLE t RENAME v TO w
++---
++ok
++
++c5:!> ALTER TABLE t RENAME w TO x
++---
++c5: Error: invalid input: unknown column w in table t
++
++c5:!> ALTER TABLE t RENAME v TO x
++---
++c5: Error: serialization failure, retry transaction
++
++c4:> COMMIT
++---
++ok
++
++c5:> ROLLBACK
++---
++ok
++
++> SELECT * FROM t
++---
++1, 'a', NULL
++2, 'b', NULL
++3, 'c', 8
++
++c6:> BEGIN
++---
++ok
++
++> ALTER TABLE t DROP u
++---
++ok
++
++c6:!> ALTER TABLE t DROP w
++---
++c6: Error: serialization failure, retry transaction
++
++c6:> ROLLBACK
++---
++ok
++
++> CREATE TABLE s (id INT PRIMARY KEY, p INT REFERENCES s, q INT UNIQUE)
++---
++ok
++
++> INSERT INTO s VALUES (1, 1, 1)
++---
++ok
++
++> ALTER TABLE s ADD r INT UNIQUE DEFAULT 0
++---
++ok
++
++!> INSERT INTO s VALUES (2, 1, 2)
++---
++Error: invalid input: value 0 already in unique column r
++
++> INSERT INTO s VALUES (2, 1, 2, 3)
++---
++ok
++
++> ALTER TABLE s ADD z INT REFERENCES s DEFAULT 1
++---
++ok
++
++!> ALTER TABLE s ADD z2 INT REFERENCES s DEFAULT 5
++---
++Error: invalid input: reference 5 not in table s
++
++> ANALYZE s
++---
++ok
++
++> SHOW STATISTICS s
++---
++'id', 2, 0, 2, 1, 2, 1, 1, NULL
++'p', 2, 0, 1, 1, 1, 1, 2, NULL
++'q', 2, 0, 2, 1, 2, 1, 1, NULL
++'r', 2, 0, 2, 0, 3, 0, 1, NULL
++'z', 2, 0, 1, 1, 1, 1, 2, NULL
++
++> ALTER TABLE s RENAME q TO qq
++---
++ok
++
++> ALTER TABLE s DROP r
++---
++ok
++
++> SHOW STATISTICS s
++---
++'id', 2, 0, 2, 1, 2, 1, 1, NULL
++'p', 2, 0, 1, 1, 1, 1, 2, NULL
++'qq', 2, 0, 2, 1, 2, 1, 1, NULL
++'z', 2, 0, 1, 1, 1, 1, 2, NULL
++
++> CREATE VIEW vv AS SELECT * FROM s
++---
++ok
++
++!> ALTER TABLE s DROP z
++---
++Error: invalid input: table s is used by view vv
++
++> DROP VIEW vv
++---
++ok
++
++> CREATE TABLE e (id INT PRIMARY KEY)
++---
++ok
++
++> ALTER TABLE e ADD n INT NOT NULL
++---
++ok
++
++!> INSERT INTO e VALUES (1)
++---
++Error: invalid input: no value given for column n with no default
++
++> INSERT INTO e VALUES (1, 4)
++---
++ok
++
++!> ALTER TABLE e ADD m INT NOT NULL
++---
++Error: invalid input: non-empty table e requires a default value for NOT NULL column m
++
++!> ALTER TABLE e ADD m INT NOT NULL DEFAULT NULL
++---
++Error: invalid input: invalid NULL default for non-nullable column m
++
++> ALTER TABLE e ADD m INT NOT NULL DEFAULT 3
++---
++ok
++
++> SELECT * FROM e
++---
++1, 4, 3

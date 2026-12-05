@@ -1,0 +1,654 @@
+diff --git a/tests/sql/parser/test_lexer.py b/tests/sql/parser/test_lexer.py
+index b11a5cb..b3637a3 100644
+--- a/tests/sql/parser/test_lexer.py
++++ b/tests/sql/parser/test_lexer.py
+@@ -254,7 +254,7 @@ class TestLexer(unittest.TestCase):
+     def test_keywords(self) -> None:
+         """All keywords are lexed case-insensitively, display as uppercase,
+         and can't be used as identifiers unless quoted."""
+-        self.assertEqual(len(Keyword), 66)
++        self.assertEqual(len(Keyword), 71)
+         for keyword in Keyword:
+             with self.subTest(keyword=keyword):
+                 self.assertEqual(Keyword.try_from(keyword.value), keyword)
+diff --git a/toydb/sql/parser/ast.py b/toydb/sql/parser/ast.py
+index 9cce5ee..a4e4926 100644
+--- a/toydb/sql/parser/ast.py
++++ b/toydb/sql/parser/ast.py
+@@ -263,6 +263,7 @@ class Expression(ABC):
+     immutable and hashable."""
+ 
+     All: ClassVar[type["All"]]
++    Case: ClassVar[type["Case"]]
+     Column: ClassVar[type["ExpressionColumn"]]
+     Literal: ClassVar[type["ExpressionLiteral"]]
+     Function: ClassVar[type["Function"]]
+@@ -310,6 +311,12 @@ class Expression(ABC):
+             case Function(_, exprs):
+                 return any(expr.walk(visitor) for expr in exprs)
+ 
++            case Case(operand, branches, else_):
++                parts = [operand, *(part for branch in branches for part in branch)]
++                if else_ is not None:
++                    parts.append(else_)
++                return all(part.walk(visitor) for part in parts if part is not None)
++
+             case All() | ExpressionColumn() | ExpressionLiteral():
+                 return True
+ 
+@@ -366,6 +373,14 @@ class Expression(ABC):
+                 for arg in args:
+                     arg.collect(visitor, exprs)
+ 
++            case Case(operand, branches, else_):
++                parts = [operand, *(part for branch in branches for part in branch)]
++                if else_ is not None:
++                    parts.append(else_)
++                for part in parts:
++                    if part is not None:
++                        part.collect(visitor, exprs)
++
+             case All() | ExpressionColumn() | ExpressionLiteral():
+                 pass
+ 
+@@ -390,6 +405,28 @@ class All(Expression):
+     """All columns, i.e. *."""
+ 
+ 
++@dataclass(frozen=True, repr=False)
++class Case(Expression):
++    """A CASE expression. In the searched form, the operand is None and each
++    branch is a (condition, result) pair. In the simple form, the operand is
++    given and each branch is a (value, result) pair. The ELSE result is None if
++    there is no ELSE. The branches are a tuple to keep expressions hashable."""
++
++    operand: Expression | None
++    branches: tuple[tuple[Expression, Expression], ...]
++    else_: Expression | None
++
++    def fmt_debug(self, pretty: bool = False) -> str:
++        operand = Raw(debug_option(self.operand, pretty))
++        branches = [(cond, result) for cond, result in self.branches]
++        else_ = Raw(debug_option(self.else_, pretty))
++        return debug_struct(
++            "Case",
++            [("operand", operand), ("branches", branches), ("else", else_)],
++            pretty,
++        )
++
++
+ @dataclass(frozen=True, repr=False)
+ class ExpressionColumn(Expression):
+     """A column reference, optionally qualified with a table name. This is
+@@ -438,6 +475,7 @@ class ExpressionOperator(Expression):
+ 
+ 
+ Expression.All = All
++Expression.Case = Case
+ Expression.Column = ExpressionColumn
+ Expression.Literal = ExpressionLiteral
+ Expression.Function = Function
+diff --git a/toydb/sql/parser/lexer.py b/toydb/sql/parser/lexer.py
+index 475ccff..8518177 100644
+--- a/toydb/sql/parser/lexer.py
++++ b/toydb/sql/parser/lexer.py
+@@ -283,6 +283,7 @@ class Keyword(enum.Enum):
+     Asc = "asc"
+     Begin = "begin"
+     Bool = "bool"
++    Case = "case"
+     Boolean = "boolean"
+     By = "by"
+     Commit = "commit"
+@@ -292,7 +293,9 @@ class Keyword(enum.Enum):
+     Delete = "delete"
+     Desc = "desc"
+     Double = "double"
++    Else = "else"
+     Drop = "drop"
++    End = "end"
+     Exists = "exists"
+     Explain = "explain"
+     False_ = "false"
+@@ -334,6 +337,7 @@ class Keyword(enum.Enum):
+     String = "string"
+     System = "system"
+     Table = "table"
++    Then = "then"
+     Text = "text"
+     Time = "time"
+     Transaction = "transaction"
+@@ -343,6 +347,7 @@ class Keyword(enum.Enum):
+     Values = "values"
+     Varchar = "varchar"
+     Where = "where"
++    When = "when"
+     Write = "write"
+ 
+     @classmethod
+diff --git a/toydb/sql/parser/parser.py b/toydb/sql/parser/parser.py
+index 580d3fd..48a7df1 100644
+--- a/toydb/sql/parser/parser.py
++++ b/toydb/sql/parser/parser.py
+@@ -691,6 +691,10 @@ class Parser:
+             case Token.Keyword(Keyword.Null):
+                 return literal(ast.Literal.Null())
+ 
++            # CASE expression, in the searched or the simple form.
++            case Token.Keyword(Keyword.Case):
++                return self.parse_case()
++
+             # Function call.
+             case Token.Ident(name) if self.next_is(Token.OpenParen()):
+                 args: list[ast.Expression] = []
+@@ -715,6 +719,29 @@ class Parser:
+             case token:
+                 raise errinput(f"expected expression atom, found {token}")
+ 
++    def parse_case(self) -> ast.Expression:
++        """Parses a CASE expression, after the CASE keyword. In the simple form
++        an operand follows CASE and each branch is a value; in the searched form
++        each branch is a condition. The parts are full expressions, and each
++        branch needs a WHEN, a THEN and a result. The ELSE result is optional,
++        and END ends the expression."""
++        operand: ast.Expression | None = None
++        if self.peek() != Token.Keyword(Keyword.When):
++            operand = self.parse_expression()
++        self.expect(Keyword.When)
++        branches: list[tuple[ast.Expression, ast.Expression]] = []
++        while True:
++            condition = self.parse_expression()
++            self.expect(Keyword.Then)
++            branches.append((condition, self.parse_expression()))
++            if not self.next_is(Keyword.When):
++                break
++        else_: ast.Expression | None = None
++        if self.next_is(Keyword.Else):
++            else_ = self.parse_expression()
++        self.expect(Keyword.End)
++        return ast.Expression.Case(operand, tuple(branches), else_)
++
+     def parse_prefix_operator_at(self, min_precedence: "Precedence") -> "PrefixOperator | None":
+         """Parses a prefix operator, if there is one and its precedence is at
+         least min_precedence."""
+diff --git a/toydb/sql/planner/optimizer.py b/toydb/sql/planner/optimizer.py
+index 3a2221c..3c02e9b 100644
+--- a/toydb/sql/planner/optimizer.py
++++ b/toydb/sql/planner/optimizer.py
+@@ -33,8 +33,12 @@ class ConstantFolding(Optimizer):
+         # Recursively transform expressions in the node tree. Post-order to
+         # partially fold child expressions as far as possible, and avoid
+         # quadratic costs.
++        #
++        # CASE expressions are folded as a whole, and their parts are never
++        # folded on their own: their evaluation is lazy, so a constant part
++        # that is never evaluated (e.g. 1 / 0) must not fail.
+         return node.transform(
+-            lambda node: node.transform_expressions(lambda expr: expr, self.fold),
++            lambda node: node.transform_expressions(lambda expr: expr, self.fold, True),
+             lambda node: node,
+         )
+ 
+diff --git a/toydb/sql/planner/plan.py b/toydb/sql/planner/plan.py
+index 3df6d8c..188be21 100644
+--- a/toydb/sql/planner/plan.py
++++ b/toydb/sql/planner/plan.py
+@@ -403,23 +403,30 @@ class Node(ABC):
+         self,
+         before: Callable[[Expression], Expression],
+         after: Callable[[Expression], Expression],
++        opaque_case: bool = False,
+     ) -> "Node":
+         """Recursively transforms all node expressions by calling the given
+-        closures on them before and after descending."""
++        closures on them before and after descending. If opaque_case is true,
++        the parts of CASE expressions are not transformed (see
++        Expression.transform)."""
++
++        def xform(expr: Expression) -> Expression:
++            return expr.transform(before, after, opaque_case)
++
+         match self:
+             case Filter(source, predicate):
+-                return Filter(source, predicate.transform(before, after))
++                return Filter(source, xform(predicate))
+             case NestedLoopJoin(left, right, predicate, outer) if predicate is not None:
+-                return NestedLoopJoin(left, right, predicate.transform(before, after), outer)
++                return NestedLoopJoin(left, right, xform(predicate), outer)
+             case Order(source, key):
+-                return Order(source, [(expr.transform(before, after), dir) for expr, dir in key])
++                return Order(source, [(xform(expr), dir) for expr, dir in key])
+             case Projection(source, expressions, aliases):
+-                expressions = [expr.transform(before, after) for expr in expressions]
++                expressions = [xform(expr) for expr in expressions]
+                 return Projection(source, expressions, aliases)
+             case Scan(table, filter, alias) if filter is not None:
+-                return Scan(table, filter.transform(before, after), alias)
++                return Scan(table, xform(filter), alias)
+             case Values(rows):
+-                return Values([[expr.transform(before, after) for expr in row] for row in rows])
++                return Values([[xform(expr) for expr in row] for row in rows])
+ 
+             case (
+                 NodeAggregate()
+diff --git a/toydb/sql/planner/planner.py b/toydb/sql/planner/planner.py
+index 7af6f97..0f5c680 100644
+--- a/toydb/sql/planner/planner.py
++++ b/toydb/sql/planner/planner.py
+@@ -514,6 +514,13 @@ class Planner:
+                         panic(f"unknown literal {literal!r}")
+             case ast.Expression.Column(table, name):
+                 return Expression.Column(scope.lookup_column(table, name))
++            case ast.Expression.Case(operand, branches, else_):
++                # The parts are built in order, so that errors are reported for
++                # every part, even those that are never evaluated.
++                built_operand = build(operand) if operand is not None else None
++                built_branches = tuple((build(c), build(r)) for c, r in branches)
++                built_else = build(else_) if else_ is not None else None
++                return Expression.Case(built_operand, built_branches, built_else)
+             case ast.Expression.Function(name, args):
+                 match (name, len(args)):
+                     # NB: aggregate functions are processed above.
+diff --git a/toydb/sql/types/expression.py b/toydb/sql/types/expression.py
+index 80e4405..244d144 100644
+--- a/toydb/sql/types/expression.py
++++ b/toydb/sql/types/expression.py
+@@ -10,6 +10,7 @@ from collections.abc import Callable
+ from dataclasses import dataclass, fields
+ from typing import TYPE_CHECKING, ClassVar, Protocol
+ 
++from toydb.encoding import serde
+ from toydb.encoding.serde import Deserializer, Serializer
+ from toydb.error import errinput, panic
+ from toydb.fmt import debug, debug_tuple
+@@ -19,6 +20,32 @@ if TYPE_CHECKING:
+     from toydb.sql.planner import Node
+ 
+ 
++def _equal(lhs: Value, rhs: Value) -> Value:
++    """Compares two values like the `=` operator. Must be of same type, except
++    floats and integers which are interchangeable. NULLs yield NULL, NaNs yield
++    NaN. Does not dispatch to Value.cmp() because comparison and sorting is
++    different for Nulls and NaNs in SQL and code."""
++    Null, Boolean, Integer = Value.Null, Value.Boolean, Value.Integer
++    Float, String = Value.Float, Value.String
++    match (lhs, rhs):
++        case (Boolean(lhs), Boolean(rhs)):
++            return Boolean(lhs == rhs)
++        case (Integer(lhs), Integer(rhs)):
++            return Boolean(lhs == rhs)
++        case (Integer(lhs), Float(rhs)):
++            return Boolean(float(lhs) == rhs)
++        case (Float(lhs), Integer(rhs)):
++            return Boolean(lhs == float(rhs))
++        case (Float(lhs), Float(rhs)):
++            return Boolean(lhs == rhs)
++        case (String(lhs), String(rhs)):
++            return Boolean(lhs == rhs)
++        case (Null(), _) | (_, Null()):
++            return Null()
++        case (lhs, rhs):
++            raise errinput(f"can't compare {lhs} and {rhs}")
++
++
+ class Expression(ABC):
+     """An expression, made up of nested operations and values. Values are
+     either constants, or numeric column references which are looked up in
+@@ -29,6 +56,7 @@ class Expression(ABC):
+     """
+ 
+     Constant: ClassVar[type["Constant"]]
++    Case: ClassVar[type["Case"]]
+     Column: ClassVar[type["Column"]]
+     And: ClassVar[type["And"]]
+     Or: ClassVar[type["Or"]]
+@@ -72,6 +100,11 @@ class Expression(ABC):
+             case Constant(value):
+                 serializer.serialize_newtype_variant(index)
+                 value.serialize(serializer)
++            case Case(operand, branches, else_):
++                serializer.serialize_tuple_variant(index)
++                serde.Option(Expression).serialize(operand, serializer)
++                _CASE_BRANCHES.serialize(list(branches), serializer)
++                serde.Option(Expression).serialize(else_, serializer)
+             case Column(column):
+                 serializer.serialize_newtype_variant(index)
+                 serializer.serialize_u64(column)
+@@ -113,6 +146,11 @@ class Expression(ABC):
+         variant = _VARIANTS[index]
+         if variant is Constant:
+             return Constant(Value.deserialize(deserializer))
++        if variant is Case:
++            operand = serde.Option(Expression).deserialize(deserializer)
++            branches = tuple(_CASE_BRANCHES.deserialize(deserializer))
++            else_ = serde.Option(Expression).deserialize(deserializer)
++            return Case(operand, branches, else_)
+         if variant is Column:
+             return Column(deserializer.deserialize_u64())
+         if variant is Is:
+@@ -147,6 +185,34 @@ class Expression(ABC):
+                     panic("invalid index")
+                 return row[index]
+ 
++            # CASE expressions. Parts are evaluated lazily, only as far as the
++            # chosen branch requires. In the searched form, conditions must be
++            # boolean or NULL (NULL and FALSE don't match). In the simple form,
++            # the operand is compared with each value like `=`, and a NULL or
++            # non-matching comparison doesn't match. Without a match, the ELSE
++            # result is used, or NULL if there is no ELSE.
++            case Case(operand, branches, else_):
++                if operand is None:
++                    for condition, result in branches:
++                        match condition.evaluate(row):
++                            case Boolean(True):
++                                return result.evaluate(row)
++                            case Boolean(False) | Null():
++                                continue
++                            case value:
++                                raise errinput(
++                                    f"CASE condition returned {value}, expected boolean"
++                                )
++                else:
++                    operand_value = operand.evaluate(row)
++                    for value, result in branches:
++                        match _equal(operand_value, value.evaluate(row)):
++                            case Boolean(True):
++                                return result.evaluate(row)
++                if else_ is not None:
++                    return else_.evaluate(row)
++                return Null()
++
+             # Logical AND. Inputs must be boolean or NULL. NULLs generally
+             # yield NULL, except the special case NULL AND false == false.
+             case And(lhs, rhs):
+@@ -189,23 +255,7 @@ class Expression(ABC):
+             # Does not dispatch to Value.cmp() because comparison and sorting
+             # is different for Nulls and NaNs in SQL and code.
+             case Equal(lhs, rhs):
+-                match (lhs.evaluate(row), rhs.evaluate(row)):
+-                    case (Boolean(lhs), Boolean(rhs)):
+-                        return Boolean(lhs == rhs)
+-                    case (Integer(lhs), Integer(rhs)):
+-                        return Boolean(lhs == rhs)
+-                    case (Integer(lhs), Float(rhs)):
+-                        return Boolean(float(lhs) == rhs)
+-                    case (Float(lhs), Integer(rhs)):
+-                        return Boolean(lhs == float(rhs))
+-                    case (Float(lhs), Float(rhs)):
+-                        return Boolean(lhs == rhs)
+-                    case (String(lhs), String(rhs)):
+-                        return Boolean(lhs == rhs)
+-                    case (Null(), _) | (_, Null()):
+-                        return Null()
+-                    case (lhs, rhs):
+-                        raise errinput(f"can't compare {lhs} and {rhs}")
++                return _equal(lhs.evaluate(row), rhs.evaluate(row))
+ 
+             case GreaterThan(lhs, rhs):
+                 match (lhs.evaluate(row), rhs.evaluate(row)):
+@@ -367,6 +417,12 @@ class Expression(ABC):
+             ):
+                 return expr.walk(visitor)
+ 
++            case Case(operand, branches, else_):
++                parts = [operand, *(part for branch in branches for part in branch)]
++                if else_ is not None:
++                    parts.append(else_)
++                return all(part.walk(visitor) for part in parts if part is not None)
++
+             case Constant() | Column():
+                 return True
+ 
+@@ -383,16 +439,27 @@ class Expression(ABC):
+         self,
+         before: Callable[["Expression"], "Expression"],
+         after: Callable[["Expression"], "Expression"],
++        opaque_case: bool = False,
+     ) -> "Expression":
+         """Transforms the expression by recursively applying the given
+         closures depth-first to each node before/after descending. The
+-        closures may raise errors."""
++        closures may raise errors.
++
++        If opaque_case is true, the closures are applied to CASE expressions
++        but not to their parts, which are left as written. This is used by
++        the optimizations that must not change the parts of a CASE."""
+ 
+         def xform(expr: Expression) -> Expression:
+-            return expr.transform(before, after)
++            return expr.transform(before, after, opaque_case)
+ 
+         expr = before(self)
+         match expr:
++            case Case(operand, branches, else_) if not opaque_case:
++                expr = Case(
++                    None if operand is None else xform(operand),
++                    tuple((xform(cond), xform(result)) for cond, result in branches),
++                    None if else_ is None else xform(else_),
++                )
+             case Add(lhs, rhs):
+                 expr = Add(xform(lhs), xform(rhs))
+             case And(lhs, rhs):
+@@ -431,6 +498,9 @@ class Expression(ABC):
+             case Not(inner):
+                 expr = Not(xform(inner))
+ 
++            case Case():
++                pass  # opaque, see above
++
+             case Constant() | Column():
+                 pass
+ 
+@@ -455,7 +525,7 @@ class Expression(ABC):
+                 case _:
+                     return expr
+ 
+-        return self.into_nnf().transform(xform, lambda e: e)
++        return self.into_nnf().transform(xform, lambda e: e, opaque_case=True)
+ 
+     def into_cnf_vec(self) -> list["Expression"]:
+         """Converts the expression into conjunctive normal form as a list of
+@@ -491,7 +561,7 @@ class Expression(ABC):
+                 case _:
+                     return expr
+ 
+-        return self.transform(xform, lambda e: e)
++        return self.transform(xform, lambda e: e, opaque_case=True)
+ 
+     @staticmethod
+     def and_vec(exprs: list["Expression"]) -> "Expression | None":
+@@ -584,6 +654,18 @@ class Constant(Expression):
+     value: Value
+ 
+ 
++@dataclass(frozen=True, repr=False)
++class Case(Expression):
++    """A CASE expression. In the searched form, each branch is a (condition,
++    result) pair and the operand is None. In the simple form, the operand is
++    given and each branch is a (value, result) pair, compared with the operand
++    like `=`. The ELSE result is None if there is no ELSE."""
++
++    operand: Expression | None
++    branches: tuple[tuple[Expression, Expression], ...]
++    else_: Expression | None
++
++
+ @dataclass(frozen=True, repr=False)
+ class Column(Expression):
+     """A column reference. Looks up the value in a row during evaluation."""
+@@ -752,8 +834,11 @@ _VARIANTS: tuple[type[Expression], ...] = (
+     SquareRoot,
+     Subtract,
+     Like,
++    Case,
+ )
+ 
++_CASE_BRANCHES = serde.Vec(serde.Tuple(Expression, Expression))
++
+ for _variant in _VARIANTS:
+     setattr(Expression, _variant.__name__, _variant)
+ 
+@@ -839,6 +924,18 @@ class ExpressionDisplay:
+             case Like(lhs, rhs):
+                 output = f"{group(lhs)} LIKE {group(rhs)}"
+ 
++            case Case(operand, branches, else_):
++                # The parts are displayed on their own, never grouped as a whole.
++                def part(expr: Expression) -> str:
++                    return str(ExpressionDisplay(expr, self.node, 0))
++
++                pieces = ["CASE" if operand is None else f"CASE {part(operand)}"]
++                pieces.extend(f"WHEN {part(c)} THEN {part(r)}" for c, r in branches)
++                if else_ is not None:
++                    pieces.append(f"ELSE {part(else_)}")
++                pieces.append("END")
++                output = " ".join(pieces)
++
+             case expr:
+                 panic(f"unknown expression {expr!r}")
+ 
+@@ -850,7 +947,7 @@ class ExpressionDisplay:
+     def precedence(expr: Expression) -> int:
+         """Precedence levels for () grouping. Matches the parser."""
+         match expr:
+-            case Column() | Constant() | SquareRoot():
++            case Column() | Constant() | SquareRoot() | Case():
+                 return 11
+             case Identity() | Negate():
+                 return 10
+diff --git a/tests/sql/testscripts/task/case_lazy b/tests/sql/testscripts/task/case_lazy
+new file mode 100644
+index 0000000..7d79ac7
+--- /dev/null
++++ b/tests/sql/testscripts/task/case_lazy
+@@ -0,0 +1,130 @@
++# CASE expressions: lazy evaluation, the simple form, NULL handling and errors.
++
++> CREATE TABLE r (id INT PRIMARY KEY, n INT, d INT)
++> INSERT INTO r VALUES (1, 10, 0), (2, 9, 3), (3, 8, 2)
++---
++ok
++
++# Only the chosen branch is evaluated, per row.
++> SELECT id, CASE WHEN d = 0 THEN NULL ELSE n / d END FROM r
++> SELECT CASE WHEN id > 0 THEN 'pos' ELSE 1 / 0 END FROM r
++!> SELECT CASE WHEN id > 1 THEN 'pos' ELSE 1 / 0 END FROM r
++> SELECT CASE WHEN FALSE THEN 1 / 0 END, CASE WHEN TRUE THEN 1 ELSE 1 / 0 END
++> SELECT CASE 2 WHEN 1 THEN 1 / 0 WHEN 2 THEN 'b' END
++!> SELECT 1 / 0 FROM r WHERE id > 100
++---
++1, NULL
++2, 3
++3, 4
++'pos'
++'pos'
++'pos'
++Error: invalid input: can't divide by zero
++NULL, 1
++'b'
++Error: invalid input: can't divide by zero
++
++# The simple form compares like `=`, and NULL never matches.
++> SELECT CASE 1 WHEN 1 THEN 'a' WHEN 1 THEN 'b' END, CASE 1 WHEN 1.0 THEN 'eq' END, CASE 0.0 WHEN -0.0 THEN 'zero' END
++> SELECT CASE NULL WHEN NULL THEN 'null' ELSE 'other' END, CASE NULL WHEN 'a' THEN 1 WHEN 2 THEN 2 ELSE 4 END
++> SELECT CASE NAN WHEN NAN THEN 'nan' ELSE 'other' END, CASE 1 WHEN NULL THEN 'a' WHEN 1 THEN 'b' END
++> SELECT CASE 2 > 1 WHEN TRUE THEN 'yes' ELSE 'no' END, CASE FALSE WHEN FALSE THEN 'f' END
++---
++'a', 'eq', 'zero'
++'other', 4
++'other', 'b'
++'yes', 'f'
++
++# Errors.
++!> SELECT CASE 1 WHEN 'a' THEN 1 END
++!> SELECT CASE 'a' WHEN 1 THEN 1 END
++!> SELECT CASE 1 / 0 WHEN 1 THEN 1 END
++!> SELECT CASE NULL WHEN 1 / 0 THEN 'a' ELSE 'b' END
++!> SELECT CASE WHEN 1 THEN 'a' END
++!> SELECT CASE WHEN 'true' THEN 'a' END
++!> SELECT CASE WHEN 1 + 1 THEN 'a' END
++!> SELECT CASE WHEN TRUE THEN 1 / 0 ELSE 1 END
++!> SELECT CASE WHEN TRUE THEN 1 WHEN 2 THEN 3 WHEN 4 THEN 5 ELSE 6 END FROM r WHERE id = 1 AND CASE WHEN id = 1 THEN 1 / 0 END = 1
++!> SELECT CASE x WHEN 1 THEN 1 END FROM r
++!> SELECT CASE WHEN TRUE THEN 1 WHEN id = 1 THEN t.x END FROM r
++!> SELECT CASE WHEN TRUE THEN 1 ELSE v END
++!> SELECT SUM(CASE WHEN COUNT(*) > 1 THEN 1 END) FROM r
++!> SELECT id FROM r HAVING CASE WHEN id > 1 THEN TRUE END
++!> SELECT CASE 1 ELSE 2 END
++!> SELECT CASE WHEN TRUE END
++!> SELECT CASE WHEN TRUE THEN 1 2 END
++!> SELECT CASE WHEN TRUE THEN 1 ELSE 2 WHEN FALSE THEN 3 END
++!> SELECT CASE WHEN TRUE THEN 1
++!> SELECT 1 END
++---
++Error: invalid input: can't compare 1 and 'a'
++Error: invalid input: can't compare 'a' and 1
++Error: invalid input: can't divide by zero
++Error: invalid input: can't divide by zero
++Error: invalid input: CASE condition returned 1, expected boolean
++Error: invalid input: CASE condition returned 'true', expected boolean
++Error: invalid input: CASE condition returned 2, expected boolean
++Error: invalid input: can't divide by zero
++Error: invalid input: can't divide by zero
++Error: invalid input: unknown column x
++Error: invalid input: unknown table t
++Error: invalid input: expression must be constant, found column v
++Error: invalid input: aggregate functions can't be nested
++Error: invalid input: HAVING requires GROUP BY or aggregate function
++Error: invalid input: expected token WHEN, found ELSE
++Error: invalid input: expected token THEN, found END
++Error: invalid input: expected token END, found 2
++Error: invalid input: expected token END, found WHEN
++Error: invalid input: unexpected end of input
++Error: invalid input: unexpected token END
++
++# Aggregates are computed before the CASE is evaluated over them.
++> SELECT CASE WHEN COUNT(n) = 0 THEN 0 ELSE SUM(id) / COUNT(n) END FROM r WHERE id > 100
++> SELECT CASE WHEN COUNT(n) = 0 THEN 0 ELSE SUM(id) / COUNT(n) END FROM r
++> SELECT SUM(CASE WHEN n > 9 THEN 1 ELSE 0 END), COUNT(CASE WHEN n > 9 THEN 1 END) FROM r
++---
++0
++2
++1, 1
++
++# Plans, with constant CASE expressions folded and others left as written.
++[plan]> SELECT id, CASE WHEN d = 0 THEN NULL ELSE n / d END FROM r
++[plan]> SELECT CASE WHEN TRUE THEN 1 ELSE 1 / 0 END, CASE 2 WHEN 1 THEN 'one' WHEN 2 THEN 'two' END
++[plan]> SELECT CASE WHEN id > 1 - 1 THEN 1 + 1 ELSE 1 / 0 END FROM r
++[plan]> SELECT CASE WHEN id > 1 THEN 1 ELSE 0 END + (2 + 3), 2 * 3 = 6 AND CASE WHEN id > 2 * 5 THEN TRUE END FROM r
++[plan]> SELECT id FROM r WHERE CASE WHEN id > 2 * 5 THEN TRUE ELSE 1 = 1 END
++[plan]> SELECT id FROM r WHERE id > 1 AND CASE WHEN TRUE THEN TRUE ELSE FALSE END
++[plan]> SELECT CASE WHEN TRUE THEN 1 END FROM r WHERE CASE WHEN FALSE THEN TRUE END
++[plan]> SELECT SUM(CASE WHEN TRUE THEN 1 ELSE 0 END) FROM r
++---
++Projection: r.id, CASE WHEN r.d = 0 THEN NULL ELSE r.n / r.d END
++└─ Scan: r
++1, NULL
++2, 3
++3, 4
++Projection: 1, 'two'
++└─ Values: blank row
++1, 'two'
++Projection: CASE WHEN r.id > 1 - 1 THEN 1 + 1 ELSE 1 / 0 END
++└─ Scan: r
++2
++2
++2
++Projection: CASE WHEN r.id > 1 THEN 1 ELSE 0 END + 5, CASE WHEN r.id > 2 * 5 THEN TRUE END
++└─ Scan: r
++5, NULL
++6, NULL
++6, NULL
++Projection: r.id
++└─ Scan: r (CASE WHEN r.id > 2 * 5 THEN TRUE ELSE 1 = 1 END)
++1
++2
++3
++Projection: r.id
++└─ Scan: r (r.id > 1)
++2
++3
++Nothing
++Aggregate: sum(CASE WHEN TRUE THEN 1 ELSE 0 END)
++└─ Scan: r
++3

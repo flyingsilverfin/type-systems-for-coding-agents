@@ -1,0 +1,905 @@
+diff --git a/tests/sql/parser/test_lexer.py b/tests/sql/parser/test_lexer.py
+index b11a5cb..b3637a3 100644
+--- a/tests/sql/parser/test_lexer.py
++++ b/tests/sql/parser/test_lexer.py
+@@ -254,7 +254,7 @@ class TestLexer(unittest.TestCase):
+     def test_keywords(self) -> None:
+         """All keywords are lexed case-insensitively, display as uppercase,
+         and can't be used as identifiers unless quoted."""
+-        self.assertEqual(len(Keyword), 66)
++        self.assertEqual(len(Keyword), 71)
+         for keyword in Keyword:
+             with self.subTest(keyword=keyword):
+                 self.assertEqual(Keyword.try_from(keyword.value), keyword)
+diff --git a/toydb/sql/parser/ast.py b/toydb/sql/parser/ast.py
+index 9cce5ee..a589350 100644
+--- a/toydb/sql/parser/ast.py
++++ b/toydb/sql/parser/ast.py
+@@ -263,6 +263,7 @@ class Expression(ABC):
+     immutable and hashable."""
+ 
+     All: ClassVar[type["All"]]
++    Case: ClassVar[type["ExpressionCase"]]
+     Column: ClassVar[type["ExpressionColumn"]]
+     Literal: ClassVar[type["ExpressionLiteral"]]
+     Function: ClassVar[type["Function"]]
+@@ -310,6 +311,10 @@ class Expression(ABC):
+             case Function(_, exprs):
+                 return any(expr.walk(visitor) for expr in exprs)
+ 
++            case ExpressionCase(operand, branches, default):
++                parts = [operand, *(e for branch in branches for e in branch), default]
++                return all(part.walk(visitor) for part in parts if part is not None)
++
+             case All() | ExpressionColumn() | ExpressionLiteral():
+                 return True
+ 
+@@ -366,6 +371,12 @@ class Expression(ABC):
+                 for arg in args:
+                     arg.collect(visitor, exprs)
+ 
++            case ExpressionCase(operand, branches, default):
++                parts = [operand, *(e for branch in branches for e in branch), default]
++                for part in parts:
++                    if part is not None:
++                        part.collect(visitor, exprs)
++
+             case All() | ExpressionColumn() | ExpressionLiteral():
+                 pass
+ 
+@@ -441,7 +452,19 @@ Expression.All = All
+ Expression.Column = ExpressionColumn
+ Expression.Literal = ExpressionLiteral
+ Expression.Function = Function
++@dataclass(frozen=True, repr=False)
++class ExpressionCase(Expression):
++    """A CASE expression. The operand is None for the searched form, and the
++    branches are (condition, result) pairs, or (value, result) pairs for the
++    simple form. The default is the ELSE result, or None if there is none."""
++
++    operand: Expression | None
++    branches: tuple[tuple[Expression, Expression], ...]
++    default: Expression | None
++
++
+ Expression.Operator = ExpressionOperator
++Expression.Case = ExpressionCase
+ 
+ 
+ class Literal(ABC):
+diff --git a/toydb/sql/parser/lexer.py b/toydb/sql/parser/lexer.py
+index 475ccff..8ff3cf9 100644
+--- a/toydb/sql/parser/lexer.py
++++ b/toydb/sql/parser/lexer.py
+@@ -285,6 +285,7 @@ class Keyword(enum.Enum):
+     Bool = "bool"
+     Boolean = "boolean"
+     By = "by"
++    Case = "case"
+     Commit = "commit"
+     Create = "create"
+     Cross = "cross"
+@@ -293,6 +294,8 @@ class Keyword(enum.Enum):
+     Desc = "desc"
+     Double = "double"
+     Drop = "drop"
++    Else = "else"
++    End = "end"
+     Exists = "exists"
+     Explain = "explain"
+     False_ = "false"
+@@ -335,6 +338,7 @@ class Keyword(enum.Enum):
+     System = "system"
+     Table = "table"
+     Text = "text"
++    Then = "then"
+     Time = "time"
+     Transaction = "transaction"
+     True_ = "true"
+@@ -342,6 +346,7 @@ class Keyword(enum.Enum):
+     Update = "update"
+     Values = "values"
+     Varchar = "varchar"
++    When = "when"
+     Where = "where"
+     Write = "write"
+ 
+diff --git a/toydb/sql/parser/parser.py b/toydb/sql/parser/parser.py
+index 580d3fd..96ad80a 100644
+--- a/toydb/sql/parser/parser.py
++++ b/toydb/sql/parser/parser.py
+@@ -691,6 +691,10 @@ class Parser:
+             case Token.Keyword(Keyword.Null):
+                 return literal(ast.Literal.Null())
+ 
++            # CASE expression.
++            case Token.Keyword(Keyword.Case):
++                return self.parse_case()
++
+             # Function call.
+             case Token.Ident(name) if self.next_is(Token.OpenParen()):
+                 args: list[ast.Expression] = []
+@@ -715,6 +719,27 @@ class Parser:
+             case token:
+                 raise errinput(f"expected expression atom, found {token}")
+ 
++    def parse_case(self) -> ast.Expression:
++        """Parses a CASE expression, after the CASE keyword. This is either the
++        searched form (CASE WHEN ... THEN ...) or the simple form (CASE operand
++        WHEN value THEN ...). Each part is a full expression, which ends at the
++        next WHEN, THEN, ELSE or END."""
++        operand: ast.Expression | None = None
++        if not self.next_is(Keyword.When):
++            operand = self.parse_expression()
++            self.expect(Keyword.When)
++        branches: list[tuple[ast.Expression, ast.Expression]] = []
++        while True:
++            condition = self.parse_expression()
++            self.expect(Keyword.Then)
++            result = self.parse_expression()
++            branches.append((condition, result))
++            if not self.next_is(Keyword.When):
++                break
++        default = self.parse_expression() if self.next_is(Keyword.Else) else None
++        self.expect(Keyword.End)
++        return ast.Expression.Case(operand, tuple(branches), default)
++
+     def parse_prefix_operator_at(self, min_precedence: "Precedence") -> "PrefixOperator | None":
+         """Parses a prefix operator, if there is one and its precedence is at
+         least min_precedence."""
+diff --git a/toydb/sql/planner/optimizer.py b/toydb/sql/planner/optimizer.py
+index 3a2221c..69b9e8e 100644
+--- a/toydb/sql/planner/optimizer.py
++++ b/toydb/sql/planner/optimizer.py
+@@ -33,8 +33,12 @@ class ConstantFolding(Optimizer):
+         # Recursively transform expressions in the node tree. Post-order to
+         # partially fold child expressions as far as possible, and avoid
+         # quadratic costs.
++        # CASE expressions are opaque: their parts are never folded, since
++        # they're evaluated lazily and may contain failing expressions.
+         return node.transform(
+-            lambda node: node.transform_expressions(lambda expr: expr, self.fold),
++            lambda node: node.transform_expressions(
++                lambda expr: expr, self.fold, descend_case=False
++            ),
+             lambda node: node,
+         )
+ 
+diff --git a/toydb/sql/planner/plan.py b/toydb/sql/planner/plan.py
+index 3df6d8c..a65649f 100644
+--- a/toydb/sql/planner/plan.py
++++ b/toydb/sql/planner/plan.py
+@@ -403,23 +403,29 @@ class Node(ABC):
+         self,
+         before: Callable[[Expression], Expression],
+         after: Callable[[Expression], Expression],
++        descend_case: bool = True,
+     ) -> "Node":
+         """Recursively transforms all node expressions by calling the given
+-        closures on them before and after descending."""
++        closures on them before and after descending. See
++        Expression.transform() for descend_case."""
++
++        def xform(expr: Expression) -> Expression:
++            return expr.transform(before, after, descend_case)
++
+         match self:
+             case Filter(source, predicate):
+-                return Filter(source, predicate.transform(before, after))
++                return Filter(source, xform(predicate))
+             case NestedLoopJoin(left, right, predicate, outer) if predicate is not None:
+-                return NestedLoopJoin(left, right, predicate.transform(before, after), outer)
++                return NestedLoopJoin(left, right, xform(predicate), outer)
+             case Order(source, key):
+-                return Order(source, [(expr.transform(before, after), dir) for expr, dir in key])
++                return Order(source, [(xform(expr), dir) for expr, dir in key])
+             case Projection(source, expressions, aliases):
+-                expressions = [expr.transform(before, after) for expr in expressions]
++                expressions = [xform(expr) for expr in expressions]
+                 return Projection(source, expressions, aliases)
+             case Scan(table, filter, alias) if filter is not None:
+-                return Scan(table, filter.transform(before, after), alias)
++                return Scan(table, xform(filter), alias)
+             case Values(rows):
+-                return Values([[expr.transform(before, after) for expr in row] for row in rows])
++                return Values([[xform(expr) for expr in row] for row in rows])
+ 
+             case (
+                 NodeAggregate()
+diff --git a/toydb/sql/planner/planner.py b/toydb/sql/planner/planner.py
+index 7af6f97..0afa579 100644
+--- a/toydb/sql/planner/planner.py
++++ b/toydb/sql/planner/planner.py
+@@ -514,6 +514,12 @@ class Planner:
+                         panic(f"unknown literal {literal!r}")
+             case ast.Expression.Column(table, name):
+                 return Expression.Column(scope.lookup_column(table, name))
++            case ast.Expression.Case(operand, branches, default):
++                return Expression.Case(
++                    build(operand) if operand is not None else None,
++                    tuple((build(condition), build(result)) for condition, result in branches),
++                    build(default) if default is not None else None,
++                )
+             case ast.Expression.Function(name, args):
+                 match (name, len(args)):
+                     # NB: aggregate functions are processed above.
+diff --git a/toydb/sql/types/expression.py b/toydb/sql/types/expression.py
+index 80e4405..51b03c5 100644
+--- a/toydb/sql/types/expression.py
++++ b/toydb/sql/types/expression.py
+@@ -29,6 +29,7 @@ class Expression(ABC):
+     """
+ 
+     Constant: ClassVar[type["Constant"]]
++    Case: ClassVar[type["Case"]]
+     Column: ClassVar[type["Column"]]
+     And: ClassVar[type["And"]]
+     Or: ClassVar[type["Or"]]
+@@ -79,6 +80,14 @@ class Expression(ABC):
+                 serializer.serialize_tuple_variant(index)
+                 expr.serialize(serializer)
+                 value.serialize(serializer)
++            case Case(operand, branches, default):
++                serializer.serialize_tuple_variant(index)
++                _serialize_optional_expression(operand, serializer)
++                serializer.serialize_seq(len(branches))
++                for condition, result in branches:
++                    condition.serialize(serializer)
++                    result.serialize(serializer)
++                _serialize_optional_expression(default, serializer)
+             case (
+                 Not(expr) | Factorial(expr) | Identity(expr) | Negate(expr) | SquareRoot(expr)
+             ):
+@@ -117,6 +126,13 @@ class Expression(ABC):
+             return Column(deserializer.deserialize_u64())
+         if variant is Is:
+             return Is(Expression.deserialize(deserializer), Value.deserialize(deserializer))
++        if variant is Case:
++            operand = _deserialize_optional_expression(deserializer)
++            branches = deserializer.deserialize_seq(
++                lambda: (Expression.deserialize(deserializer), Expression.deserialize(deserializer))
++            )
++            default = _deserialize_optional_expression(deserializer)
++            return Case(operand, tuple(branches), default)
+         if variant in (Not, Factorial, Identity, Negate, SquareRoot):
+             return variant(Expression.deserialize(deserializer))  # type: ignore[call-arg]
+         lhs = Expression.deserialize(deserializer)
+@@ -147,6 +163,30 @@ class Expression(ABC):
+                     panic("invalid index")
+                 return row[index]
+ 
++            # CASE. Evaluated lazily: only the operand (if any), the conditions
++            # or values up to the chosen branch, and the chosen result are
++            # evaluated. Searched form conditions must be boolean or NULL, and
++            # the simple form compares the operand with each value using =.
++            case Case(operand, branches, default):
++                if operand is None:
++                    for condition, result in branches:
++                        match condition.evaluate(row):
++                            case Boolean(True):
++                                return result.evaluate(row)
++                            case Boolean(False) | Null():
++                                continue
++                            case value:
++                                raise errinput(
++                                    f"CASE condition returned {value}, expected boolean"
++                                )
++                else:
++                    value = operand.evaluate(row)
++                    for test, result in branches:
++                        equal = Expression.Equal(Constant(value), Constant(test.evaluate(row)))
++                        if equal.evaluate(None) == Boolean(True):
++                            return result.evaluate(row)
++                return default.evaluate(row) if default is not None else Null()
++
+             # Logical AND. Inputs must be boolean or NULL. NULLs generally
+             # yield NULL, except the special case NULL AND false == false.
+             case And(lhs, rhs):
+@@ -367,6 +407,10 @@ class Expression(ABC):
+             ):
+                 return expr.walk(visitor)
+ 
++            case Case(operand, branches, default):
++                parts = [operand, *(e for branch in branches for e in branch), default]
++                return all(part.walk(visitor) for part in parts if part is not None)
++
+             case Constant() | Column():
+                 return True
+ 
+@@ -383,16 +427,27 @@ class Expression(ABC):
+         self,
+         before: Callable[["Expression"], "Expression"],
+         after: Callable[["Expression"], "Expression"],
++        descend_case: bool = True,
+     ) -> "Expression":
+         """Transforms the expression by recursively applying the given
+         closures depth-first to each node before/after descending. The
+-        closures may raise errors."""
++        closures may raise errors. If descend_case is false, CASE expressions
++        are opaque: their parts are not transformed (the closures are still
++        applied to the CASE itself)."""
+ 
+         def xform(expr: Expression) -> Expression:
+-            return expr.transform(before, after)
++            return expr.transform(before, after, descend_case)
+ 
+         expr = before(self)
+         match expr:
++            case Case(operand, branches, default) if descend_case:
++                expr = Case(
++                    xform(operand) if operand is not None else None,
++                    tuple((xform(c), xform(r)) for c, r in branches),
++                    xform(default) if default is not None else None,
++                )
++            case Case():
++                pass
+             case Add(lhs, rhs):
+                 expr = Add(xform(lhs), xform(rhs))
+             case And(lhs, rhs):
+@@ -455,7 +510,7 @@ class Expression(ABC):
+                 case _:
+                     return expr
+ 
+-        return self.into_nnf().transform(xform, lambda e: e)
++        return self.into_nnf().transform(xform, lambda e: e, descend_case=False)
+ 
+     def into_cnf_vec(self) -> list["Expression"]:
+         """Converts the expression into conjunctive normal form as a list of
+@@ -491,7 +546,7 @@ class Expression(ABC):
+                 case _:
+                     return expr
+ 
+-        return self.transform(xform, lambda e: e)
++        return self.transform(xform, lambda e: e, descend_case=False)
+ 
+     @staticmethod
+     def and_vec(exprs: list["Expression"]) -> "Expression | None":
+@@ -584,6 +639,18 @@ class Constant(Expression):
+     value: Value
+ 
+ 
++@dataclass(frozen=True, repr=False)
++class Case(Expression):
++    """A CASE expression. For the searched form the operand is None and the
++    branches are (condition, result) pairs. For the simple form the operand is
++    compared with each branch's value (the first element of the pair). The
++    default is the ELSE result, or None if there is none."""
++
++    operand: Expression | None
++    branches: tuple[tuple[Expression, Expression], ...]
++    default: Expression | None
++
++
+ @dataclass(frozen=True, repr=False)
+ class Column(Expression):
+     """A column reference. Looks up the value in a row during evaluation."""
+@@ -752,12 +819,29 @@ _VARIANTS: tuple[type[Expression], ...] = (
+     SquareRoot,
+     Subtract,
+     Like,
++    Case,
+ )
+ 
+ for _variant in _VARIANTS:
+     setattr(Expression, _variant.__name__, _variant)
+ 
+ 
++def _serialize_optional_expression(expr: Expression | None, serializer: Serializer) -> None:
++    """Serializes an optional expression, like a Rust `Option<Expression>`."""
++    if expr is None:
++        serializer.serialize_none()
++    else:
++        serializer.serialize_some()
++        expr.serialize(serializer)
++
++
++def _deserialize_optional_expression(deserializer: Deserializer) -> Expression | None:
++    """Deserializes an optional expression, like a Rust `Option<Expression>`."""
++    if deserializer.deserialize_option():
++        return Expression.deserialize(deserializer)
++    return None
++
++
+ class ColumnLabels(Protocol):
+     """Looks up column labels when displaying expressions. Implemented by
+     `sql.planner.Node`, which is what the Rust code uses directly."""
+@@ -788,6 +872,20 @@ class ExpressionDisplay:
+         match self.expr:
+             case Constant(value):
+                 output = str(value)
++            case Case(operand, branches, default):
++                # Parts are displayed without grouping, and the CASE itself is
++                # never grouped (it has atom precedence).
++                def part(expr: Expression) -> str:
++                    return str(ExpressionDisplay(expr, self.node, 0))
++
++                output = "CASE"
++                if operand is not None:
++                    output += f" {part(operand)}"
++                for condition, result in branches:
++                    output += f" WHEN {part(condition)} THEN {part(result)}"
++                if default is not None:
++                    output += f" ELSE {part(default)}"
++                output += " END"
+             case Column(index):
+                 match self.node.column_label(index):
+                     case Label.None_():
+@@ -850,7 +948,7 @@ class ExpressionDisplay:
+     def precedence(expr: Expression) -> int:
+         """Precedence levels for () grouping. Matches the parser."""
+         match expr:
+-            case Column() | Constant() | SquareRoot():
++            case Case() | Column() | Constant() | SquareRoot():
+                 return 11
+             case Identity() | Negate():
+                 return 10
+diff --git a/tests/sql/testscripts/task/case_keywords b/tests/sql/testscripts/task/case_keywords
+new file mode 100644
+index 0000000..cc5c075
+--- /dev/null
++++ b/tests/sql/testscripts/task/case_keywords
+@@ -0,0 +1,59 @@
++# CASE, WHEN, THEN, ELSE and END are case-insensitive reserved keywords.
++> select case when true then 1 else 2 end
++---
++1
++
++> SELECT CaSe WhEn FALSE tHeN 1 eLsE 2 EnD
++---
++2
++
++# They can't be unquoted identifiers, but quoted they are valid.
++!> CREATE TABLE x (id INT PRIMARY KEY, end INT)
++---
++Error: invalid input: expected identifier, got END
++
++!> CREATE TABLE case (id INT PRIMARY KEY)
++---
++Error: invalid input: expected identifier, got CASE
++
++> CREATE TABLE "case" (id INT PRIMARY KEY, "when" INT, "then" STRING, "else" STRING, "end" INT)
++> INSERT INTO "case" VALUES (1, 1, 'a', 'b', 3)
++---
++ok
++
++> SELECT CASE "when" WHEN 1 THEN "then" ELSE "else" END FROM "case"
++---
++'a'
++
++schema case
++---
++CREATE TABLE "case" (
++  id INTEGER PRIMARY KEY,
++  "when" INTEGER DEFAULT NULL,
++  "then" STRING DEFAULT NULL,
++  "else" STRING DEFAULT NULL,
++  "end" INTEGER DEFAULT NULL
++)
++
++# A constant CASE as a column default is evaluated once, and shown in the schema.
++> CREATE TABLE d (id INT PRIMARY KEY, kind STRING DEFAULT CASE WHEN 1 > 2 THEN 'vip' ELSE 'std' END)
++> INSERT INTO d (id) VALUES (1)
++---
++ok
++
++> SELECT * FROM d
++---
++1, 'std'
++
++schema d
++---
++CREATE TABLE d (
++  id INTEGER PRIMARY KEY,
++  kind STRING DEFAULT 'std'
++)
++
++# The header shows an alias only.
++[header]> SELECT CASE WHEN TRUE THEN 1 END, CASE WHEN TRUE THEN 2 END AS two
++---
++, two
++1, 2
+diff --git a/tests/sql/testscripts/task/case_plans b/tests/sql/testscripts/task/case_plans
+new file mode 100644
+index 0000000..f4aef7e
+--- /dev/null
++++ b/tests/sql/testscripts/task/case_plans
+@@ -0,0 +1,170 @@
++> CREATE TABLE t (id INT PRIMARY KEY, g STRING UNIQUE, v INT)
++> INSERT INTO t VALUES (1, 'a', 10), (2, 'b', 20), (3, 'c', 30), (4, 'd', 40)
++---
++ok
++
++# Display of CASE expressions, in the form written.
++[plan]> SELECT id, CASE WHEN v > 10 THEN 'big' WHEN v > 5 THEN 'mid' ELSE 'small' END FROM t
++---
++Projection: t.id, CASE WHEN t.v > 10 THEN 'big' WHEN t.v > 5 THEN 'mid' ELSE 'small' END
++└─ Scan: t
++1, 'mid'
++2, 'big'
++3, 'big'
++4, 'big'
++
++[plan]> SELECT CASE WHEN v > 10 OR g = 'a' AND id < 3 THEN v + 1 ELSE -v * 2 END, CASE v + id WHEN 11 THEN TRUE ELSE g = 'a' OR g = 'b' END FROM t
++---
++Projection: CASE WHEN t.v > 10 OR t.g = 'a' AND t.id < 3 THEN t.v + 1 ELSE -t.v * 2 END, CASE t.v + t.id WHEN 11 THEN TRUE ELSE t.g = 'a' OR t.g = 'b' END
++└─ Scan: t
++11, TRUE
++21, TRUE
++31, FALSE
++41, FALSE
++
++[plan]> SELECT CASE WHEN v >= 20 THEN (v + 1) * 2 WHEN g != 'a' THEN -(v + id) END FROM t
++---
++Projection: CASE WHEN t.v > 20 OR t.v = 20 THEN (t.v + 1) * 2 WHEN NOT t.g = 'a' THEN -(t.v + t.id) END
++└─ Scan: t
++NULL
++42
++62
++82
++
++[plan]> SELECT CASE WHEN v > 10 THEN 1 ELSE 2 END + 1, 2 * CASE g WHEN 'a' THEN 1 END, -CASE WHEN v > 10 THEN 1 END, NOT CASE WHEN v > 10 THEN TRUE END FROM t
++---
++Projection: CASE WHEN t.v > 10 THEN 1 ELSE 2 END + 1, 2 * CASE t.g WHEN 'a' THEN 1 END, -CASE WHEN t.v > 10 THEN 1 END, NOT CASE WHEN t.v > 10 THEN TRUE END
++└─ Scan: t
++3, 2, NULL, NULL
++2, NULL, -1, FALSE
++2, NULL, -1, FALSE
++2, NULL, -1, FALSE
++
++[plan]> SELECT CASE WHEN v > 10 THEN 1 END IS NULL, CASE WHEN id > 3 THEN 3 END!, sqrt(CASE WHEN id > 1 THEN id * id END) FROM t
++---
++Projection: CASE WHEN t.v > 10 THEN 1 END IS NULL, CASE WHEN t.id > 3 THEN 3 END!, sqrt(CASE WHEN t.id > 1 THEN t.id * t.id END)
++└─ Scan: t
++TRUE, NULL, NULL
++FALSE, NULL, 2.0
++FALSE, NULL, 3.0
++FALSE, 6, 4.0
++
++[plan]> SELECT g, SUM(CASE WHEN v > 10 THEN 1 ELSE 0 END), CASE WHEN COUNT(*) > 1 THEN 'many' ELSE 'one' END FROM t GROUP BY g
++---
++Projection: t.g, #1, CASE WHEN #2 > 1 THEN 'many' ELSE 'one' END
++└─ Aggregate: t.g, sum(CASE WHEN t.v > 10 THEN 1 ELSE 0 END), count(TRUE)
++   └─ Scan: t
++'a', 0, 'one'
++'b', 1, 'one'
++'c', 1, 'one'
++'d', 1, 'one'
++
++[plan]> UPDATE t SET v = CASE WHEN v IS NULL THEN 0 ELSE v + 1 END WHERE CASE id WHEN 4 THEN TRUE ELSE FALSE END
++---
++Update: t (v=CASE WHEN t.v IS NULL THEN 0 ELSE t.v + 1 END)
++└─ Scan: t (CASE t.id WHEN 4 THEN TRUE ELSE FALSE END)
++
++# Constant CASE expressions are folded.
++[plan]> SELECT CASE WHEN TRUE THEN 1 ELSE 1 / 0 END, CASE 2 WHEN 1 THEN 'one' WHEN 2 THEN 'two' END
++---
++Projection: 1, 'two'
++└─ Values: blank row
++1, 'two'
++
++[plan]> SELECT id, CASE WHEN 1 + 1 = 2 THEN 'two' END, 1 + CASE 3 WHEN 3 THEN 10 END, v + CASE WHEN FALSE THEN 1 ELSE 2 END FROM t WHERE id = 1
++---
++Projection: t.id, 'two', 11, t.v + 2
++└─ KeyLookup: t (1)
++1, 'two', 11, 12
++
++[plan]> SELECT * FROM t WHERE id = CASE WHEN TRUE THEN 2 ELSE 3 END
++---
++KeyLookup: t (2)
++2, 'b', 20
++
++[plan]> SELECT * FROM t WHERE g = CASE 1 WHEN 1 THEN 'b' END
++---
++IndexLookup: t.g ('b')
++2, 'b', 20
++
++[plan]> SELECT * FROM t WHERE CASE WHEN FALSE THEN TRUE END
++---
++Nothing
++
++[plan]> SELECT id FROM t WHERE v > 15 AND CASE WHEN TRUE THEN TRUE ELSE FALSE END
++---
++Projection: t.id
++└─ Scan: t (t.v > 15)
++2
++3
++4
++
++[plan]> INSERT INTO t VALUES (5, 'e', CASE WHEN TRUE THEN 50 ELSE 1 / 0 END)
++---
++Insert: t
++└─ Values: 5, 'e', 50
++
++# CASE expressions with columns are left as written.
++[plan]> SELECT CASE WHEN id > 1 - 1 THEN 1 + 1 ELSE 1 / 0 END FROM t
++---
++Projection: CASE WHEN t.id > 1 - 1 THEN 1 + 1 ELSE 1 / 0 END
++└─ Scan: t
++2
++2
++2
++2
++2
++
++[plan]> SELECT CASE WHEN v > 10 THEN CASE WHEN TRUE THEN 1 END WHEN TRUE AND FALSE THEN 2 END FROM t
++---
++Projection: CASE WHEN t.v > 10 THEN CASE WHEN TRUE THEN 1 END WHEN TRUE AND FALSE THEN 2 END
++└─ Scan: t
++NULL
++1
++1
++1
++1
++
++[plan]> SELECT CASE WHEN v > 10 THEN 1 ELSE 0 END + (2 + 3), 2 * 3 = 6 AND CASE WHEN v > 2 * 5 THEN TRUE END FROM t
++---
++Projection: CASE WHEN t.v > 10 THEN 1 ELSE 0 END + 5, CASE WHEN t.v > 2 * 5 THEN TRUE END
++└─ Scan: t
++5, NULL
++6, TRUE
++6, TRUE
++6, TRUE
++6, TRUE
++
++[plan]> SELECT SUM(CASE WHEN TRUE THEN 1 ELSE 0 END) FROM t
++---
++Aggregate: sum(CASE WHEN TRUE THEN 1 ELSE 0 END)
++└─ Scan: t
++5
++
++[plan]> SELECT id FROM t WHERE CASE WHEN v > 2 * 5 THEN TRUE ELSE 1 = 1 END
++---
++Projection: t.id
++└─ Scan: t (CASE WHEN t.v > 2 * 5 THEN TRUE ELSE 1 = 1 END)
++1
++2
++3
++4
++5
++
++[plan]> SELECT * FROM t WHERE id = 1 + 1 AND CASE WHEN v > 10 THEN TRUE ELSE FALSE END
++---
++Filter: CASE WHEN t.v > 10 THEN TRUE ELSE FALSE END
++└─ KeyLookup: t (2)
++2, 'b', 20
++
++[plan]> SELECT id FROM t ORDER BY CASE g WHEN 'b' THEN 0 ELSE 1 END DESC, id
++---
++Remap: t.id (dropped: t.g)
++└─ Order: CASE t.g WHEN 'b' THEN 0 ELSE 1 END desc, t.id asc
++   └─ Projection: t.id, t.g
++      └─ Scan: t
++1
++3
++4
++5
++2
+diff --git a/tests/sql/testscripts/task/case_semantics b/tests/sql/testscripts/task/case_semantics
+new file mode 100644
+index 0000000..4ff9b27
+--- /dev/null
++++ b/tests/sql/testscripts/task/case_semantics
+@@ -0,0 +1,128 @@
++> CREATE TABLE t (id INT PRIMARY KEY, g STRING, v INT)
++> INSERT INTO t VALUES (1, 'a', 10), (2, 'b', 20), (3, 'b', NULL), (4, 'a', 5)
++---
++ok
++
++# Lazy evaluation per row, and conditions are checked per row.
++> SELECT id, CASE WHEN v = 0 THEN NULL ELSE 100 / v END FROM t
++---
++1, 10
++2, 5
++3, NULL
++4, 20
++
++> SELECT CASE WHEN id > 0 THEN 'pos' ELSE 1 / 0 END FROM t
++---
++'pos'
++'pos'
++'pos'
++'pos'
++
++> SELECT CASE WHEN id > 0 THEN 'pos' ELSE 1 / 0 END FROM t WHERE id > 100
++---
++ok
++
++!> SELECT CASE WHEN id > 3 THEN 'pos' ELSE 1 / 0 END FROM t
++---
++Error: invalid input: can't divide by zero
++
++!> SELECT 1 / 0 FROM t WHERE id > 100
++---
++Error: invalid input: can't divide by zero
++
++!> SELECT id FROM t WHERE CASE WHEN v > 10 THEN 1 ELSE 0 END
++---
++Error: invalid input: filter returned 0, expected boolean
++
++> SELECT id FROM t WHERE CASE WHEN v > 10 THEN TRUE END
++---
++2
++
++# Simple form, with the first matching value and NULL never matching.
++> SELECT CASE 1 WHEN 1 THEN 'a' WHEN 1 THEN 'b' END, CASE 1 WHEN 1.0 THEN 'eq' END, CASE 0.0 WHEN -0.0 THEN 'zero' END
++---
++'a', 'eq', 'zero'
++
++> SELECT CASE NULL WHEN NULL THEN 'null' ELSE 'other' END, CASE 1 WHEN NULL THEN 'a' WHEN 1 THEN 'b' END
++---
++'other', 'b'
++
++> SELECT CASE NAN WHEN NAN THEN 'nan' ELSE 'other' END
++---
++'other'
++
++# Aggregates inside and around CASE.
++> SELECT g, SUM(CASE WHEN v > 10 THEN 1 ELSE 0 END), CASE WHEN COUNT(*) > 1 THEN 'many' ELSE 'one' END FROM t GROUP BY g ORDER BY g
++---
++'a', 0, 'many'
++'b', 1, 'many'
++
++> SELECT g, CASE g WHEN 'a' THEN SUM(v) WHEN 'b' THEN COUNT(*) END FROM t GROUP BY g ORDER BY g
++---
++'a', 15
++'b', 2
++
++> SELECT CASE WHEN COUNT(v) = 0 THEN 0 ELSE SUM(id) / COUNT(v) END, COUNT(*) FROM t WHERE id > 100
++---
++0, 0
++
++> SELECT CASE WHEN v < 15 THEN 'low' ELSE 'high' END, COUNT(*) FROM t GROUP BY CASE WHEN v < 15 THEN 'low' ELSE 'high' END
++---
++'high', 2
++'low', 2
++
++> SELECT g FROM t GROUP BY g ORDER BY CASE WHEN SUM(v) IS NULL THEN 0 ELSE 1 END, MAX(id) DESC
++---
++'a'
++'b'
++
++!> SELECT CASE WHEN v < 15 THEN 'low' END, COUNT(*) FROM t GROUP BY CASE WHEN v < 15 THEN 'low' ELSE 'high' END
++---
++Error: invalid input: column v must be used in an aggregate or GROUP BY expression
++
++!> SELECT SUM(CASE WHEN COUNT(*) > 1 THEN 1 END) FROM t
++---
++Error: invalid input: aggregate functions can't be nested
++
++# Joins and ORDER BY on columns not in the SELECT list.
++> SELECT id FROM t ORDER BY CASE g WHEN 'b' THEN 0 WHEN 'a' THEN 1 ELSE 2 END, id DESC
++---
++3
++2
++4
++1
++
++> SELECT id AS k FROM t ORDER BY CASE k WHEN 2 THEN 0 ELSE 1 END, k
++---
++2
++1
++3
++4
++
++> SELECT a.id, b.id FROM t a JOIN t b ON CASE WHEN a.v > b.v THEN a.g = b.g END
++---
++1, 4
++
++# Writes.
++> UPDATE t SET v = CASE WHEN v = 0 THEN 0 ELSE 2000 / v END WHERE CASE WHEN id = 1 THEN TRUE END
++---
++ok
++
++> UPDATE t SET v = CASE WHEN v = 0 THEN 0 ELSE 2000 / v END
++---
++ok
++
++> SELECT * FROM t
++---
++1, 'a', 10
++2, 'b', 100
++3, 'b', NULL
++4, 'a', 400
++
++> DELETE FROM t WHERE CASE id WHEN 4 THEN TRUE ELSE FALSE END
++---
++ok
++
++!> UPDATE t SET v = CASE id WHEN 3 THEN 'three' ELSE 7 END
++---
++Error: invalid input: invalid datatype STRING for INTEGER column v
+diff --git a/tests/sql/testscripts/task/case_syntax_errors b/tests/sql/testscripts/task/case_syntax_errors
+new file mode 100644
+index 0000000..e4d64e3
+--- /dev/null
++++ b/tests/sql/testscripts/task/case_syntax_errors
+@@ -0,0 +1,89 @@
++# Syntax errors are reported at the first token that doesn't fit.
++!> SELECT CASE END
++---
++Error: invalid input: expected expression atom, found END
++
++!> SELECT CASE 1 END
++---
++Error: invalid input: expected token WHEN, found END
++
++!> SELECT CASE 1 ELSE 2 END
++---
++Error: invalid input: expected token WHEN, found ELSE
++
++!> SELECT CASE WHEN TRUE END
++---
++Error: invalid input: expected token THEN, found END
++
++!> SELECT CASE WHEN THEN 1 END
++---
++Error: invalid input: expected expression atom, found THEN
++
++!> SELECT CASE WHEN TRUE THEN 1 2 END
++---
++Error: invalid input: expected token END, found 2
++
++!> SELECT CASE WHEN TRUE THEN 1 ELSE 2 WHEN FALSE THEN 3 END
++---
++Error: invalid input: expected token END, found WHEN
++
++!> SELECT CASE WHEN TRUE THEN 1 ELSE 2, 3 END
++---
++Error: invalid input: expected token END, found ,
++
++!> SELECT (CASE WHEN TRUE THEN 1) END
++---
++Error: invalid input: expected token END, found )
++
++!> SELECT CASE 1 WHEN 1 THEN 2 ELSE 3 FROM t
++---
++Error: invalid input: expected token END, found FROM
++
++!> SELECT CASE WHEN TRUE THEN 1
++---
++Error: invalid input: unexpected end of input
++
++!> SELECT WHEN TRUE THEN 1 END
++---
++Error: invalid input: expected expression atom, found WHEN
++
++!> SELECT 1 END
++---
++Error: invalid input: unexpected token END
++
++# Errors in the condition values.
++!> SELECT CASE WHEN 1 THEN 'a' END
++---
++Error: invalid input: CASE condition returned 1, expected boolean
++
++!> SELECT CASE WHEN 'true' THEN 'a' END
++---
++Error: invalid input: CASE condition returned 'true', expected boolean
++
++!> SELECT CASE WHEN 0.0 THEN 'a' END
++---
++Error: invalid input: CASE condition returned 0.0, expected boolean
++
++!> SELECT CASE WHEN 1 + 1 THEN 'a' END
++---
++Error: invalid input: CASE condition returned 2, expected boolean
++
++!> SELECT CASE 1 WHEN 'a' THEN 1 END
++---
++Error: invalid input: can't compare 1 and 'a'
++
++!> SELECT CASE 'a' WHEN 1 THEN 1 END
++---
++Error: invalid input: can't compare 'a' and 1
++
++!> SELECT CASE TRUE WHEN 1 THEN 'x' ELSE 'y' END
++---
++Error: invalid input: can't compare TRUE and 1
++
++!> SELECT CASE 1 / 0 WHEN 1 THEN 1 END
++---
++Error: invalid input: can't divide by zero
++
++!> SELECT CASE NULL WHEN 1 / 0 THEN 'a' ELSE 'b' END
++---
++Error: invalid input: can't divide by zero

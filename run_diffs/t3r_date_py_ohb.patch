@@ -1,0 +1,1001 @@
+diff --git a/tests/sql/parser/test_lexer.py b/tests/sql/parser/test_lexer.py
+index c512aed..54dfa53 100644
+--- a/tests/sql/parser/test_lexer.py
++++ b/tests/sql/parser/test_lexer.py
+@@ -254,7 +254,7 @@ class TestLexer(unittest.TestCase):
+     def test_keywords(self) -> None:
+         """All keywords are lexed case-insensitively, display as uppercase,
+         and can't be used as identifiers unless quoted."""
+-        self.assertEqual(len(Keyword), 75)
++        self.assertEqual(len(Keyword), 76)
+         for keyword in Keyword:
+             with self.subTest(keyword=keyword):
+                 self.assertEqual(Keyword.try_from(keyword.value), keyword)
+diff --git a/tests/sql/types/test_value.py b/tests/sql/types/test_value.py
+index 0267688..3c89595 100644
+--- a/tests/sql/types/test_value.py
++++ b/tests/sql/types/test_value.py
+@@ -278,6 +278,7 @@ class TestDataType(unittest.TestCase):
+             (DataType.Integer, "INTEGER", "Integer", "01"),
+             (DataType.Float, "FLOAT", "Float", "02"),
+             (DataType.String, "STRING", "String", "03"),
++            (DataType.Date, "DATE", "Date", "04"),
+         ]
+         self.assertEqual(len(DataType), len(expect))
+         for datatype, display, debugged, encoded in expect:
+@@ -287,7 +288,7 @@ class TestDataType(unittest.TestCase):
+                 self.assertEqual(bincode.serialize(datatype).hex(), encoded)
+                 self.assertEqual(bincode.deserialize(DataType, bytes.fromhex(encoded)), datatype)
+         with self.assertRaises(Error):
+-            bincode.deserialize(DataType, b"\x04")
++            bincode.deserialize(DataType, b"\x05")
+ 
+ 
+ class TestLabel(unittest.TestCase):
+diff --git a/toydb/sql/execution/aggregator.py b/toydb/sql/execution/aggregator.py
+index 75c0bdb..554ad29 100644
+--- a/toydb/sql/execution/aggregator.py
++++ b/toydb/sql/execution/aggregator.py
+@@ -7,7 +7,7 @@ from abc import ABC
+ from dataclasses import dataclass
+ from typing import ClassVar
+ 
+-from toydb.error import panic
++from toydb.error import errinput, panic
+ from toydb.iter import IntoIter, Map
+ from toydb.sql.planner import Aggregate
+ from toydb.sql.types import Expression, Row, Rows, Value
+@@ -113,6 +113,14 @@ class Accumulator(ABC):
+         # Aggregates ignore NULL values.
+         if value == Value.Null():
+             return self
++        # SUM and AVG are only defined for numbers. Dates would otherwise be
++        # accepted by the date arithmetic of checked_add().
++        if isinstance(value, Value.Date):
++            match self:
++                case Sum():
++                    raise errinput(f"SUM can't be used with {value.datatype()}")
++                case Average():
++                    raise errinput(f"AVG can't be used with {value.datatype()}")
+         match self:
+             case Average(count, sum):
+                 return Average(count + 1, sum.checked_add(value))
+diff --git a/toydb/sql/parser/ast.py b/toydb/sql/parser/ast.py
+index 06cc96e..463cc87 100644
+--- a/toydb/sql/parser/ast.py
++++ b/toydb/sql/parser/ast.py
+@@ -595,6 +595,7 @@ class Literal(ABC):
+     Integer: ClassVar[type["Integer"]]
+     Float: ClassVar[type["Float"]]
+     String: ClassVar[type["String"]]
++    Date: ClassVar[type["Date"]]
+ 
+     def __repr__(self) -> str:
+         return self.fmt_debug()
+@@ -643,11 +644,20 @@ class String(Literal):
+     value: str
+ 
+ 
++@dataclass(frozen=True, repr=False)
++class Date(Literal):
++    """A date literal, DATE 'YYYY-MM-DD', as a day number where 0001-01-01 is
++    day 1. Validated by the parser."""
++
++    value: int
++
++
+ Literal.Null = Null
+ Literal.Boolean = Boolean
+ Literal.Integer = Integer
+ Literal.Float = Float
+ Literal.String = String
++Literal.Date = Date
+ 
+ 
+ class Operator(ABC):
+diff --git a/toydb/sql/parser/lexer.py b/toydb/sql/parser/lexer.py
+index babd054..85f910b 100644
+--- a/toydb/sql/parser/lexer.py
++++ b/toydb/sql/parser/lexer.py
+@@ -290,6 +290,7 @@ class Keyword(enum.Enum):
+     Create = "create"
+     Cross = "cross"
+     Csv = "csv"
++    Date = "date"
+     Default = "default"
+     Delete = "delete"
+     Desc = "desc"
+diff --git a/toydb/sql/parser/parser.py b/toydb/sql/parser/parser.py
+index bb84b34..ce92613 100644
+--- a/toydb/sql/parser/parser.py
++++ b/toydb/sql/parser/parser.py
+@@ -12,7 +12,7 @@ from typing import ClassVar
+ from toydb.error import Error, errinput
+ from toydb.sql.parser import ast
+ from toydb.sql.parser.lexer import Keyword, Lexer, Token
+-from toydb.sql.types.value import DataType
++from toydb.sql.types.value import DataType, parse_date
+ 
+ U64_MAX = 2**64 - 1
+ I64_MAX = 2**63 - 1
+@@ -284,6 +284,8 @@ class Parser:
+                 datatype = DataType.Integer
+             case Token.Keyword(Keyword.String | Keyword.Text | Keyword.Varchar):
+                 datatype = DataType.String
++            case Token.Keyword(Keyword.Date):
++                datatype = DataType.Date
+             case token:
+                 raise errinput(f"unexpected token {token}")
+         column = ast.Column(
+@@ -768,6 +770,15 @@ class Parser:
+                 return literal(ast.Literal.Float(float("nan")))
+             case Token.Keyword(Keyword.Null):
+                 return literal(ast.Literal.Null())
++            case Token.Keyword(Keyword.Date):
++                match self.next():
++                    case Token.String(s):
++                        days = parse_date(s)
++                        if days is None:
++                            raise errinput(f"invalid date '{s}'")
++                        return literal(ast.Literal.Date(days))
++                    case token:
++                        raise errinput(f"expected date string, found {token}")
+ 
+             # Function call.
+             case Token.Ident(name) if self.next_is(Token.OpenParen()):
+diff --git a/toydb/sql/planner/plan.py b/toydb/sql/planner/plan.py
+index 3df6d8c..804115e 100644
+--- a/toydb/sql/planner/plan.py
++++ b/toydb/sql/planner/plan.py
+@@ -499,7 +499,7 @@ class Node(ABC):
+                 if alias is not None:
+                     f += f" as {alias}.{name}"
+                 if values and len(values) < 10:
+-                    f += " ({})".format(", ".join(str(value) for value in values))
++                    f += " ({})".format(", ".join(value.fmt_sql() for value in values))
+                 else:
+                     f += f" ({len(values)} values)"
+ 
+@@ -508,7 +508,7 @@ class Node(ABC):
+                 if alias is not None:
+                     f += f" as {alias}"
+                 if keys and len(keys) < 10:
+-                    f += " ({})".format(", ".join(str(key) for key in keys))
++                    f += " ({})".format(", ".join(key.fmt_sql() for key in keys))
+                 else:
+                     f += f" ({len(keys)} keys)"
+ 
+diff --git a/toydb/sql/planner/planner.py b/toydb/sql/planner/planner.py
+index 2b9830b..f1428d7 100644
+--- a/toydb/sql/planner/planner.py
++++ b/toydb/sql/planner/planner.py
+@@ -564,6 +564,8 @@ class Planner:
+                         return Expression.Constant(Value.Float(f))
+                     case ast.Literal.String(s):
+                         return Expression.Constant(Value.String(s))
++                    case ast.Literal.Date(days):
++                        return Expression.Constant(Value.Date(days))
+                     case _:
+                         panic(f"unknown literal {literal!r}")
+             case ast.Expression.Column(table, name):
+diff --git a/toydb/sql/types/expression.py b/toydb/sql/types/expression.py
+index 80e4405..c9ac04f 100644
+--- a/toydb/sql/types/expression.py
++++ b/toydb/sql/types/expression.py
+@@ -133,7 +133,7 @@ class Expression(ABC):
+         references are looked up in the given row (or panic if the row is
+         None)."""
+         Null, Boolean, Integer = Value.Null, Value.Boolean, Value.Integer
+-        Float, String = Value.Float, Value.String
++        Float, String, Date = Value.Float, Value.String, Value.Date
+ 
+         match self:
+             # Constant values return themselves.
+@@ -202,6 +202,8 @@ class Expression(ABC):
+                         return Boolean(lhs == rhs)
+                     case (String(lhs), String(rhs)):
+                         return Boolean(lhs == rhs)
++                    case (Date(lhs), Date(rhs)):
++                        return Boolean(lhs == rhs)
+                     case (Null(), _) | (_, Null()):
+                         return Null()
+                     case (lhs, rhs):
+@@ -221,6 +223,8 @@ class Expression(ABC):
+                         return Boolean(lhs > rhs)
+                     case (String(lhs), String(rhs)):
+                         return Boolean(lhs > rhs)
++                    case (Date(lhs), Date(rhs)):
++                        return Boolean(lhs > rhs)
+                     case (Null(), _) | (_, Null()):
+                         return Null()
+                     case (lhs, rhs):
+@@ -240,6 +244,8 @@ class Expression(ABC):
+                         return Boolean(lhs < rhs)
+                     case (String(lhs), String(rhs)):
+                         return Boolean(lhs < rhs)
++                    case (Date(lhs), Date(rhs)):
++                        return Boolean(lhs < rhs)
+                     case (Null(), _) | (_, Null()):
+                         return Null()
+                     case (lhs, rhs):
+@@ -787,7 +793,7 @@ class ExpressionDisplay:
+ 
+         match self.expr:
+             case Constant(value):
+-                output = str(value)
++                output = value.fmt_sql()
+             case Column(index):
+                 match self.node.column_label(index):
+                     case Label.None_():
+diff --git a/toydb/sql/types/formats.py b/toydb/sql/types/formats.py
+index 131235a..dfa0919 100644
+--- a/toydb/sql/types/formats.py
++++ b/toydb/sql/types/formats.py
+@@ -13,7 +13,7 @@ import re
+ from toydb.encoding.json import JSON
+ from toydb.error import panic
+ from toydb.sql.types.expression import Expression
+-from toydb.sql.types.value import I64_MAX, I64_MIN, DataType, Value
++from toydb.sql.types.value import I64_MAX, I64_MIN, DataType, Value, parse_date
+ 
+ _INTEGER = re.compile(r"-?[0-9]+")
+ """An optionally negative decimal integer, ASCII digits only."""
+@@ -100,6 +100,9 @@ def from_text(text: str, datatype: DataType) -> Value:
+                 return Value.Float(float(text))
+         case DataType.String:
+             return Value.String(text)
++        case DataType.Date:
++            if (days := parse_date(text)) is not None:
++                return Value.Date(days)
+         case _:
+             panic(f"unknown datatype {datatype}")
+     raise ValueError(f"invalid {datatype} value {text!r}")
+diff --git a/toydb/sql/types/schema.py b/toydb/sql/types/schema.py
+index d3af862..4c45912 100644
+--- a/toydb/sql/types/schema.py
++++ b/toydb/sql/types/schema.py
+@@ -101,7 +101,7 @@ class Table(encoding.Value):
+ 
+     def __str__(self) -> str:
+         """Formats the table as a SQL CREATE TABLE statement."""
+-        return self.format(str)
++        return self.format(Value.fmt_sql)
+ 
+     def format(self, format_value: Callable[[Value], str]) -> str:
+         """Formats the table as a SQL CREATE TABLE statement, using the given
+diff --git a/toydb/sql/types/value.py b/toydb/sql/types/value.py
+index 60ce73f..4a6dfca 100644
+--- a/toydb/sql/types/value.py
++++ b/toydb/sql/types/value.py
+@@ -3,6 +3,7 @@
+ Mirrors `src/sql/types/value.rs`.
+ """
+ 
++import datetime
+ import enum
+ import math
+ import struct
+@@ -14,7 +15,7 @@ from typing import TYPE_CHECKING, ClassVar, Protocol, Self, runtime_checkable
+ from toydb import encoding
+ from toydb.encoding.serde import Deserializer, Serializer
+ from toydb.error import errdata, errinput, panic
+-from toydb.fmt import debug_f64, debug_tuple, escape_debug
++from toydb.fmt import Raw, debug_f64, debug_tuple, escape_debug
+ 
+ if TYPE_CHECKING:
+     from toydb.sql.parser import ast
+@@ -23,6 +24,12 @@ I64_MIN = -(2**63)
+ I64_MAX = 2**63 - 1
+ U32_MAX = 2**32 - 1
+ 
++DATE_MIN = datetime.date.min.toordinal()
++"""The smallest date, 0001-01-01, as a day number (proleptic Gregorian
++ordinal, where 0001-01-01 is day 1)."""
++DATE_MAX = datetime.date.max.toordinal()
++"""The largest date, 9999-12-31, as a day number."""
++
+ 
+ class DataType(enum.Enum):
+     """A primitive SQL data type. For simplicity, only a handful of scalar
+@@ -36,6 +43,8 @@ class DataType(enum.Enum):
+     """A 64-bit floating point number."""
+     String = 3
+     """A UTF-8 encoded string."""
++    Date = 4
++    """A calendar date (proleptic Gregorian), from 0001-01-01 to 9999-12-31."""
+ 
+     def __str__(self) -> str:
+         match self:
+@@ -47,6 +56,8 @@ class DataType(enum.Enum):
+                 return "FLOAT"
+             case DataType.String:
+                 return "STRING"
++            case DataType.Date:
++                return "DATE"
+ 
+     def serialize(self, serializer: Serializer) -> None:
+         serializer.serialize_unit_variant(self.value)
+@@ -71,6 +82,7 @@ class Value(encoding.Value):
+     Integer: ClassVar[type["Integer"]]
+     Float: ClassVar[type["Float"]]
+     String: ClassVar[type["String"]]
++    Date: ClassVar[type["Date"]]
+ 
+     def __str__(self) -> str:
+         match self:
+@@ -86,14 +98,28 @@ class Value(encoding.Value):
+                 return debug_f64(f)
+             case String(string):
+                 return f"'{escape_debug(string)}'"
++            case Date(days):
++                return format_date(days)
+             case _:
+                 panic(f"unknown value {self!r}")
+ 
++    def fmt_sql(self) -> str:
++        """Formats the value as SQL text, i.e. the literal that produces it,
++        as used in plans and schemas. This is the value display, except for
++        dates which are displayed as DATE 'YYYY-MM-DD'."""
++        match self:
++            case Date(days):
++                return f"DATE '{format_date(days)}'"
++            case _:
++                return str(self)
++
+     def __repr__(self) -> str:
+         return self.fmt_debug()
+ 
+     def fmt_debug(self, pretty: bool = False) -> str:
+         """Formats the value like the Rust `#[derive(Debug)]`."""
++        if isinstance(self, Date):
++            return debug_tuple("Date", [Raw(str(self))], pretty)
+         values = [getattr(self, field.name) for field in fields(self)]  # type: ignore[arg-type]
+         return debug_tuple(type(self).__name__, values, pretty)
+ 
+@@ -113,6 +139,9 @@ class Value(encoding.Value):
+             case String(value):
+                 serializer.serialize_newtype_variant(4)
+                 serializer.serialize_str(value)
++            case Date(value):
++                serializer.serialize_newtype_variant(5)
++                serializer.serialize_i64(value)
+             case _:
+                 panic(f"unknown value {self!r}")
+ 
+@@ -129,8 +158,13 @@ class Value(encoding.Value):
+                 return Float(deserializer.deserialize_f64())
+             case 4:
+                 return String(deserializer.deserialize_str())
++            case 5:
++                days = deserializer.deserialize_i64()
++                if not DATE_MIN <= days <= DATE_MAX:
++                    raise deserializer.custom(f"invalid date {days}")
++                return Date(days)
+             case index:
+-                raise deserializer.invalid_variant(index, 5)
++                raise deserializer.invalid_variant(index, 6)
+ 
+     def __eq__(self, other: object) -> bool:
+         """Consider Nulls and ±NaNs equal. Integers and floats are compared
+@@ -148,6 +182,8 @@ class Value(encoding.Value):
+                 return a == b or math.isnan(a) and math.isnan(b)
+             case (String(a), String(b)):
+                 return a == b
++            case (Date(a), Date(b)):
++                return a == b
+             case (Null(), Null()):
+                 return True
+             case (_, _):
+@@ -171,6 +207,8 @@ class Value(encoding.Value):
+                 return hash((Float, _to_bits(v)))
+             case String(v):
+                 return hash((String, v))
++            case Date(v):
++                return hash((Date, v))
+             case _:
+                 panic(f"unknown value {self!r}")
+ 
+@@ -179,7 +217,8 @@ class Value(encoding.Value):
+         Consider Nulls and NaNs equal when ordering.
+ 
+         We establish a total order across all types, even though mixed types
+-        will rarely/never come up: String > Integer/Float > Boolean > Null.
++        will rarely/never come up: Date > String > Integer/Float > Boolean >
++        Null.
+         """
+         match (self, other):
+             case (Null(), Null()):
+@@ -196,6 +235,8 @@ class Value(encoding.Value):
+                 return _total_cmp(a, b)
+             case (String(a), String(b)):
+                 return (a > b) - (a < b)
++            case (Date(a), Date(b)):
++                return (a > b) - (a < b)
+ 
+             case (Null(), _):
+                 return -1
+@@ -213,7 +254,11 @@ class Value(encoding.Value):
+                 return -1
+             case (_, Integer()):
+                 return 1
+-            # String is ordered last.
++            case (String(), _):
++                return -1
++            case (_, String()):
++                return 1
++            # Date is ordered last.
+             case _:
+                 panic(f"can't compare {self!r} and {other!r}")
+ 
+@@ -242,6 +287,8 @@ class Value(encoding.Value):
+                 return DataType.Float
+             case String():
+                 return DataType.String
++            case Date():
++                return DataType.Date
+             case _:
+                 panic(f"unknown value {self!r}")
+ 
+@@ -268,9 +315,11 @@ class Value(encoding.Value):
+                 return Float(lhs + float(rhs))
+             case (Float(lhs), Float(rhs)):
+                 return Float(lhs + rhs)
+-            case (Null(), Integer() | Float() | Null()):
++            case (Date(days), Integer(n)) | (Integer(n), Date(days)):
++                return _date_from_days(days + n)
++            case (Null(), Integer() | Float() | Date() | Null()):
+                 return Null()
+-            case (Integer() | Float(), Null()):
++            case (Integer() | Float() | Date(), Null()):
+                 return Null()
+             case (lhs, rhs):
+                 raise errinput(f"can't add {lhs} and {rhs}")
+@@ -385,9 +434,13 @@ class Value(encoding.Value):
+                 return Float(lhs - float(rhs))
+             case (Float(lhs), Float(rhs)):
+                 return Float(lhs - rhs)
+-            case (Null(), Integer() | Float() | Null()):
++            case (Date(days), Integer(n)):
++                return _date_from_days(days - n)
++            case (Date(lhs), Date(rhs)):
++                return Integer(lhs - rhs)
++            case (Null(), Integer() | Float() | Date() | Null()):
+                 return Null()
+-            case (Integer() | Float(), Null()):
++            case (Integer() | Float() | Date(), Null()):
+                 return Null()
+             case (lhs, rhs):
+                 raise errinput(f"can't subtract {lhs} and {rhs}")
+@@ -489,11 +542,50 @@ class String(Value):
+     value: str
+ 
+ 
++@dataclass(frozen=True, eq=False, repr=False)
++class Date(Value):
++    """A calendar date in the proleptic Gregorian calendar, from 0001-01-01 to
++    9999-12-31, as a day number where 0001-01-01 is day 1."""
++
++    value: int
++
++
+ Value.Null = Null
+ Value.Boolean = Boolean
+ Value.Integer = Integer
+ Value.Float = Float
+ Value.String = String
++Value.Date = Date
++
++
++def parse_date(text: str) -> int | None:
++    """Parses a date of the exact form YYYY-MM-DD (ASCII digits), returning
++    its day number, or None if it isn't a valid date between 0001-01-01 and
++    9999-12-31."""
++    if len(text) != 10 or text[4] != "-" or text[7] != "-":
++        return None
++    parts = (text[0:4], text[5:7], text[8:10])
++    if not all(all("0" <= c <= "9" for c in part) for part in parts):
++        return None
++    year, month, day = (int(part) for part in parts)
++    try:
++        return datetime.date(year, month, day).toordinal()
++    except ValueError:
++        return None
++
++
++def format_date(days: int) -> str:
++    """Formats a day number as YYYY-MM-DD."""
++    date = datetime.date.fromordinal(days)
++    return f"{date.year:04}-{date.month:02}-{date.day:02}"
++
++
++def _date_from_days(days: int) -> "Date":
++    """Returns the date with the given day number, or errors if it is out of
++    range."""
++    if not DATE_MIN <= days <= DATE_MAX:
++        raise errinput("date out of range")
++    return Date(days)
+ 
+ 
+ def serialize_f64(value: float, serializer: Serializer) -> None:
+diff --git a/tests/e2e/scripts/task/date_cluster b/tests/e2e/scripts/task/date_cluster
+new file mode 100644
+index 0000000..64ab551
+--- /dev/null
++++ b/tests/e2e/scripts/task/date_cluster
+@@ -0,0 +1,75 @@
++cluster nodes=3
++---
++ok
++
++c1:> CREATE TABLE cal (day DATE PRIMARY KEY, name STRING, moved DATE DEFAULT DATE '2024-12-26' INDEX)
++c1:> INSERT INTO cal (day, name) VALUES (DATE '2024-12-25', 'xmas'), (DATE '0001-01-01', 'first')
++c2:> SELECT day, name, moved, moved - day FROM cal
++---
++c2: 0001-01-01, 'first', 2024-12-26, 739245
++c2: 2024-12-25, 'xmas', 2024-12-26, 1
++
++c1:> BEGIN
++c1:> INSERT INTO cal (day, name) VALUES (DATE '2025-01-01', 'a')
++c2:> BEGIN
++c2:!> INSERT INTO cal (day, name) VALUES (DATE '2025-01-01', 'b')
++c1:> COMMIT
++c2:> ROLLBACK
++---
++c2: Error: serialization failure, retry transaction
++
++c3:!> INSERT INTO cal (day, name) VALUES (DATE '2025-01-01', 'c')
++c3:> SELECT * FROM cal WHERE moved = DATE '2024-12-26'
++---
++c3: Error: invalid input: primary key 2025-01-01 already exists
++c3: 0001-01-01, 'first', 2024-12-26
++c3: 2024-12-25, 'xmas', 2024-12-26
++c3: 2025-01-01, 'a', 2024-12-26
++
++table cal
++table cal raw=true
++---
++CREATE TABLE cal (
++  day DATE PRIMARY KEY,
++  name STRING DEFAULT NULL,
++  moved DATE DEFAULT DATE '2024-12-26' INDEX
++)
++Table {
++    name: "cal",
++    primary_key: 0,
++    columns: [
++        Column {
++            name: "day",
++            datatype: Date,
++            nullable: false,
++            default: None,
++            unique: true,
++            index: false,
++            references: None,
++        },
++        Column {
++            name: "name",
++            datatype: String,
++            nullable: true,
++            default: Some(
++                Null,
++            ),
++            unique: false,
++            index: false,
++            references: None,
++        },
++        Column {
++            name: "moved",
++            datatype: Date,
++            nullable: true,
++            default: Some(
++                Date(
++                    2024-12-26,
++                ),
++            ),
++            unique: false,
++            index: true,
++            references: None,
++        },
++    ],
++}
+diff --git a/tests/sql/testscripts/task/date_ext b/tests/sql/testscripts/task/date_ext
+new file mode 100644
+index 0000000..417739d
+--- /dev/null
++++ b/tests/sql/testscripts/task/date_ext
+@@ -0,0 +1,77 @@
++> CREATE TABLE ev (id INT PRIMARY KEY, d DATE DEFAULT DATE '2024-01-01' INDEX, n INT)
++> INSERT INTO ev VALUES (1, DATE '2024-02-29', 1), (2, NULL, 2), (3, DATE '0001-01-01', 3), (4, DATE '2024-02-29', 4)
++> CREATE TABLE ev2 (id INT PRIMARY KEY, d DATE DEFAULT DATE '2024-01-01' INDEX, n INT)
++> CREATE TABLE ev3 (id INT PRIMARY KEY, d DATE DEFAULT DATE '2024-01-01' INDEX, n INT)
++---
++ok
++
++> EXPORT ev AS CSV
++> EXPORT ev AS JSON
++> EXPORT ev AS SQL
++[json]> SELECT id, d, d - DATE '2024-01-01' FROM ev
++[json]> IMPORT INTO ev2 FROM CSV 'id,d,n', '1,2024-02-29,1', '2,,2'
++[json]> IMPORT INTO ev3 FROM JSON '{"id":1,"d":{"type":"DATE","value":"2024-02-29"},"n":1}', '{"id":2,"d":null}'
++> SELECT * FROM ev2
++> SELECT * FROM ev3
++> ANALYZE ev
++> SHOW STATISTICS ev
++> SELECT * FROM ev WHERE d = DATE '2024-02-29' OR d IS NULL
++> SELECT d, COUNT(*) FROM ev GROUP BY d ORDER BY d DESC
++> SHOW STATEMENTS
++---
++id,d,n
++1,2024-02-29,1
++2,,2
++3,0001-01-01,3
++4,2024-02-29,4
++{"id":1,"d":{"type":"DATE","value":"2024-02-29"},"n":1}
++{"id":2,"d":null,"n":2}
++{"id":3,"d":{"type":"DATE","value":"0001-01-01"},"n":3}
++{"id":4,"d":{"type":"DATE","value":"2024-02-29"},"n":4}
++CREATE TABLE ev (
++  id INTEGER PRIMARY KEY,
++  d DATE DEFAULT DATE '2024-01-01' INDEX,
++  n INTEGER DEFAULT NULL
++);
++INSERT INTO ev VALUES (1, DATE '2024-02-29', 1);
++INSERT INTO ev VALUES (2, NULL, 2);
++INSERT INTO ev VALUES (3, DATE '0001-01-01', 3);
++INSERT INTO ev VALUES (4, DATE '2024-02-29', 4);
++{"result":"select","columns":["ev.id","ev.d",null],"rows":[[1,{"type":"DATE","value":"2024-02-29"},59],[2,null,null],[3,{"type":"DATE","value":"0001-01-01"},-738885],[4,{"type":"DATE","value":"2024-02-29"},59]]}
++{"result":"insert","count":2}
++{"result":"insert","count":2}
++1, 2024-02-29, 1
++2, NULL, 2
++1, 2024-02-29, 1
++2, NULL, NULL
++'id', 4, 0, 4, 1, 4, 1, 1, NULL
++'d', 4, 1, 2, 0001-01-01, 2024-02-29, 2024-02-29, 2, NULL
++'n', 4, 0, 4, 1, 4, 1, 1, NULL
++1, 2024-02-29, 1
++2, NULL, 2
++4, 2024-02-29, 4
++2024-02-29, 2
++0001-01-01, 1
++NULL, 1
++'CREATE TABLE ev (id INTEGER PRIMARY KEY, d DATE DEFAULT ? INDEX, n INTEGER)', 1, 0, 0
++'INSERT INTO ev VALUES (?, ?, ?), (?, ?, ?), (?, ?, ?), (?, ?, ?)', 1, 0, 4
++'CREATE TABLE ev2 (id INTEGER PRIMARY KEY, d DATE DEFAULT ? INDEX, n INTEGER)', 1, 0, 0
++'CREATE TABLE ev3 (id INTEGER PRIMARY KEY, d DATE DEFAULT ? INDEX, n INTEGER)', 1, 0, 0
++'EXPORT ev AS CSV', 1, 0, 4
++'EXPORT ev AS JSON', 1, 0, 4
++'EXPORT ev AS SQL', 1, 0, 4
++'SELECT id, d, d - ? FROM ev', 1, 0, 4
++'IMPORT INTO ev2 FROM CSV ?, ?, ?', 1, 0, 2
++'IMPORT INTO ev3 FROM JSON ?, ?', 1, 0, 2
++'SELECT * FROM ev2', 1, 0, 2
++'SELECT * FROM ev3', 1, 0, 2
++'ANALYZE ev', 1, 0, 0
++'SHOW STATISTICS ev', 1, 0, 3
++'SELECT * FROM ev WHERE d = ? OR d IS NULL', 1, 0, 3
++'SELECT d, count(*) FROM ev GROUP BY d ORDER BY d DESC', 1, 0, 3
++
++!> IMPORT INTO ev2 FROM CSV 'id,d,n', '5,2024-02-30,1'
++!> IMPORT INTO ev2 FROM JSON '{"id":6,"d":"2024-02-29"}'
++---
++Error: invalid input: invalid value for DATE column d on line 2
++Error: invalid input: invalid value for DATE column d on line 1
+diff --git a/tests/sql/testscripts/task/date_spec b/tests/sql/testscripts/task/date_spec
+new file mode 100644
+index 0000000..87a7bce
+--- /dev/null
++++ b/tests/sql/testscripts/task/date_spec
+@@ -0,0 +1,312 @@
++# Literal errors
++!> SELECT DATE '2023-02-29'
++!> SELECT DATE '2024-13-01'
++!> SELECT DATE '2024-00-10'
++!> SELECT DATE '2024-01-00'
++!> SELECT DATE '2024-01-32'
++!> SELECT DATE '2024-04-31'
++!> SELECT DATE '1900-02-29'
++!> SELECT DATE '0000-01-01'
++!> SELECT DATE '2024-1-15'
++!> SELECT DATE '24-01-15'
++!> SELECT DATE '2024/01/15'
++!> SELECT DATE '20240115'
++!> SELECT DATE '+024-01-15'
++!> SELECT DATE '2024-01-15T00:00:00'
++!> SELECT DATE '2024-01-15 '
++!> SELECT DATE 'today'
++!> SELECT DATE ''
++!> SELECT DATE 20240115
++!> SELECT DATE d
++!> SELECT DATE ('2024-01-15')
++!> SELECT DATE NULL
++!> SELECT DATE FROM t
++!> SELECT DATE
++!> SELECT DATE '2024-13-01' +
++!> SELECT DATE '2024-13-01', DATE 'today'
++!> SELECT FROM DATE '2024-13-01'
++!> SELECT DATE 'it''s'
++!> CREATE TABLE date (id INT PRIMARY KEY)
++!> CREATE TABLE t (id INT PRIMARY KEY, date DATE)
++!> CREATE TABLE t (id INT PRIMARY KEY, d DATE DEFAULT DATE '2024-02-30')
++---
++Error: invalid input: invalid date '2023-02-29'
++Error: invalid input: invalid date '2024-13-01'
++Error: invalid input: invalid date '2024-00-10'
++Error: invalid input: invalid date '2024-01-00'
++Error: invalid input: invalid date '2024-01-32'
++Error: invalid input: invalid date '2024-04-31'
++Error: invalid input: invalid date '1900-02-29'
++Error: invalid input: invalid date '0000-01-01'
++Error: invalid input: invalid date '2024-1-15'
++Error: invalid input: invalid date '24-01-15'
++Error: invalid input: invalid date '2024/01/15'
++Error: invalid input: invalid date '20240115'
++Error: invalid input: invalid date '+024-01-15'
++Error: invalid input: invalid date '2024-01-15T00:00:00'
++Error: invalid input: invalid date '2024-01-15 '
++Error: invalid input: invalid date 'today'
++Error: invalid input: invalid date ''
++Error: invalid input: expected date string, found 20240115
++Error: invalid input: expected date string, found d
++Error: invalid input: expected date string, found (
++Error: invalid input: expected date string, found NULL
++Error: invalid input: expected date string, found FROM
++Error: invalid input: unexpected end of input
++Error: invalid input: invalid date '2024-13-01'
++Error: invalid input: invalid date '2024-13-01'
++Error: invalid input: expected expression atom, found FROM
++Error: invalid input: invalid date 'it's'
++Error: invalid input: expected identifier, got DATE
++Error: invalid input: expected identifier, got DATE
++Error: invalid input: invalid date '2024-02-30'
++
++> SELECT date '2024-01-15', DATE '0033-04-03', '2024-01-15', DATE '2024-02-29', DATE '0004-02-29', DATE '1600-02-29'
++> SELECT DATE '2024-01-15' = DATE '2024-01-15', DATE '2024-12-31' < DATE '2025-01-01', DATE '0999-12-31' < DATE '1000-01-01', DATE '2024-01-15' > NULL
++> SELECT DATE '2024-01-15' + 1, 1 + DATE '2024-01-15', DATE '2024-01-15' - 1, DATE '2024-01-15' - -17, DATE '2024-02-28' + 2, DATE '1900-02-28' + 1
++> SELECT DATE '2024-01-15' - DATE '2024-01-01', DATE '2024-01-01' - DATE '2024-01-15', DATE '2024-03-01' - DATE '2024-02-01', DATE '9999-12-31' - DATE '0001-01-01'
++> SELECT DATE '2024-01-01' + 2 * 3, DATE '2024-01-10' - 1 - 2, DATE '2024-01-10' - DATE '2024-01-01' + 1, 1 + DATE '2024-01-10' - DATE '2024-01-01'
++> SELECT DATE '9999-12-30' + 1, DATE '0001-01-01' + 3652058, DATE '2024-01-15' + NULL, NULL + DATE '2024-01-15', DATE '2024-01-15' - NULL, NULL - DATE '2024-01-15'
++> SELECT DATE '2024-01-15' IS NULL, DATE '2024-01-15' IS NOT NULL, (DATE '2024-01-15'), DATE '2024-01-15' != DATE '2024-01-16', DATE '2024-01-15' >= DATE '2024-01-15', DATE '2024-01-15' <= DATE '2024-01-14'
++---
++2024-01-15, 0033-04-03, '2024-01-15', 2024-02-29, 0004-02-29, 1600-02-29
++TRUE, TRUE, TRUE, NULL
++2024-01-16, 2024-01-16, 2024-01-14, 2024-02-01, 2024-03-01, 1900-03-01
++14, -14, 29, 3652058
++2024-01-07, 2024-01-07, 10, 10
++9999-12-31, 9999-12-31, NULL, NULL, NULL, NULL
++FALSE, TRUE, 2024-01-15, TRUE, TRUE, FALSE
++
++!> SELECT DATE '9999-12-31' + 1
++!> SELECT 1 + DATE '9999-12-31'
++!> SELECT DATE '0001-01-01' - 1
++!> SELECT DATE '2024-01-15' + 3000000
++!> SELECT DATE '2024-01-15' + 9223372036854775807
++!> SELECT DATE '2024-01-15' - 9223372036854775807
++!> SELECT DATE '2024-01-15' - (-9223372036854775807 - 1)
++!> SELECT DATE '2024-01-15' = '2024-01-15'
++!> SELECT '2024-01-15' < DATE '2024-01-15'
++!> SELECT DATE '2024-01-15' > 20240115
++!> SELECT DATE '2024-01-15' != TRUE
++!> SELECT 1.5 = DATE '2024-01-15'
++!> SELECT DATE '2024-01-15' IS NAN
++!> SELECT DATE '2024-01-15' LIKE '2024%'
++!> SELECT DATE '2024-01-15' + DATE '2024-01-16'
++!> SELECT 1 - DATE '2024-01-15'
++!> SELECT DATE '2024-01-15' + 1.0
++!> SELECT 1.5 + DATE '2024-01-15'
++!> SELECT DATE '2024-01-15' - 0.5
++!> SELECT DATE '2024-01-15' + TRUE
++!> SELECT DATE '2024-01-15' + '1'
++!> SELECT DATE '2024-01-15' * 2
++!> SELECT 2 * DATE '2024-01-15'
++!> SELECT DATE '2024-01-15' / 2
++!> SELECT DATE '2024-01-15' % 7
++!> SELECT DATE '2024-01-15' ^ 2
++!> SELECT -DATE '2024-01-15'
++!> SELECT +DATE '2024-01-15'
++!> SELECT DATE '2024-01-15'!
++!> SELECT sqrt(DATE '2024-01-15')
++!> SELECT DATE '2024-01-15' * NULL
++!> SELECT NULL / DATE '2024-01-15'
++!> SELECT NOT DATE '2024-01-15'
++!> SELECT DATE '2024-01-15' AND TRUE
++---
++Error: invalid input: date out of range
++Error: invalid input: date out of range
++Error: invalid input: date out of range
++Error: invalid input: date out of range
++Error: invalid input: date out of range
++Error: invalid input: date out of range
++Error: invalid input: date out of range
++Error: invalid input: can't compare 2024-01-15 and '2024-01-15'
++Error: invalid input: can't compare '2024-01-15' and 2024-01-15
++Error: invalid input: can't compare 2024-01-15 and 20240115
++Error: invalid input: can't compare 2024-01-15 and TRUE
++Error: invalid input: can't compare 1.5 and 2024-01-15
++Error: invalid input: IS NAN can't be used with DATE
++Error: invalid input: can't LIKE 2024-01-15 and '2024%'
++Error: invalid input: can't add 2024-01-15 and 2024-01-16
++Error: invalid input: can't subtract 1 and 2024-01-15
++Error: invalid input: can't add 2024-01-15 and 1.0
++Error: invalid input: can't add 1.5 and 2024-01-15
++Error: invalid input: can't subtract 2024-01-15 and 0.5
++Error: invalid input: can't add 2024-01-15 and TRUE
++Error: invalid input: can't add 2024-01-15 and '1'
++Error: invalid input: can't multiply 2024-01-15 and 2
++Error: invalid input: can't multiply 2 and 2024-01-15
++Error: invalid input: can't divide 2024-01-15 and 2
++Error: invalid input: can't take remainder of 2024-01-15 and 7
++Error: invalid input: can't exponentiate 2024-01-15 and 2
++Error: invalid input: can't negate 2024-01-15
++Error: invalid input: can't take the identity of 2024-01-15
++Error: invalid input: can't take factorial of 2024-01-15
++Error: invalid input: can't take square root of 2024-01-15
++Error: invalid input: can't multiply 2024-01-15 and NULL
++Error: invalid input: can't divide NULL and 2024-01-15
++Error: invalid input: can't NOT 2024-01-15
++Error: invalid input: can't AND 2024-01-15 and TRUE
++
++> CREATE TABLE "date" (id INT PRIMARY KEY, "date" DATE)
++> CREATE TABLE trip (id INT PRIMARY KEY, start DATE INDEX, finish DATE, cost INT)
++> CREATE TABLE holiday (day DATE PRIMARY KEY, name STRING NOT NULL, moved DATE DEFAULT DATE '2024-12-24' + 2, seen DATE UNIQUE)
++schema
++---
++CREATE TABLE "date" (
++  id INTEGER PRIMARY KEY,
++  "date" DATE DEFAULT NULL
++)
++CREATE TABLE holiday (
++  day DATE PRIMARY KEY,
++  name STRING NOT NULL,
++  moved DATE DEFAULT DATE '2024-12-26',
++  seen DATE DEFAULT NULL UNIQUE INDEX
++)
++CREATE TABLE trip (
++  id INTEGER PRIMARY KEY,
++  start DATE DEFAULT NULL INDEX,
++  finish DATE DEFAULT NULL,
++  cost INTEGER DEFAULT NULL
++)
++
++!> CREATE TABLE x (id INT PRIMARY KEY, d DATE DEFAULT '2024-01-15')
++!> CREATE TABLE x (id INT PRIMARY KEY, d DATE DEFAULT 20240115)
++!> CREATE TABLE x (id INT PRIMARY KEY, n INT DEFAULT DATE '2024-01-15')
++!> CREATE TABLE x (id INT PRIMARY KEY, d DATE DEFAULT DATE '9999-12-31' + 1)
++!> CREATE TABLE x (id INT PRIMARY KEY, d INT REFERENCES holiday)
++!> CREATE TABLE x (id INT PRIMARY KEY, d DATE REFERENCES trip)
++---
++Error: invalid input: invalid default type STRING for DATE column d
++Error: invalid input: invalid default type INTEGER for DATE column d
++Error: invalid input: invalid default type DATE for INTEGER column n
++Error: invalid input: date out of range
++Error: invalid input: can't reference DATE primary key of holiday from INTEGER column d
++Error: invalid input: can't reference INTEGER primary key of trip from DATE column d
++
++> INSERT INTO trip VALUES (1, DATE '2024-05-01', DATE '2024-05-10', 100), (2, DATE '2024-12-20', DATE '2025-01-03', 250), (3, DATE '2024-05-01', NULL, NULL)
++> INSERT INTO holiday (day, name) VALUES (DATE '2024-12-25', 'xmas'), (DATE '2024-05-01', 'may day')
++[plan]> SELECT DATE '2024-02-28' + 2, DATE '2024-03-01' - DATE '2024-02-01', DATE '2024-01-01' < DATE '2024-01-02'
++[plan]> SELECT id, finish - start, finish + 1 FROM trip WHERE finish >= DATE '2024-05-01' + 9 ORDER BY finish DESC
++[plan]> SELECT * FROM holiday WHERE day = DATE '2024-12-25' OR day = DATE '2024-04-30' + 1
++[plan]> SELECT id FROM trip WHERE start = DATE '2024-05-01' AND cost > 50
++[plan]> SELECT trip.id, holiday.name FROM trip JOIN holiday ON trip.start = holiday.day
++[plan]> INSERT INTO holiday (day, name) VALUES (DATE '2025-01-01', 'new year')
++[plan]> UPDATE trip SET finish = start + 7 WHERE finish IS NULL
++[plan]> DELETE FROM holiday WHERE day = DATE '2025-01-01'
++---
++Projection: DATE '2024-03-01', 29, TRUE
++└─ Values: blank row
++2024-03-01, 29, TRUE
++Remap: trip.id, #1, #2 (dropped: trip.finish)
++└─ Order: trip.finish desc
++   └─ Projection: trip.id, trip.finish - trip.start, trip.finish + 1, trip.finish
++      └─ Scan: trip (trip.finish > DATE '2024-05-10' OR trip.finish = DATE '2024-05-10')
++2, 14, 2025-01-04
++1, 9, 2024-05-11
++KeyLookup: holiday (DATE '2024-12-25', DATE '2024-05-01')
++2024-12-25, 'xmas', 2024-12-26, NULL
++2024-05-01, 'may day', 2024-12-26, NULL
++Projection: trip.id
++└─ Filter: trip.cost > 50
++   └─ IndexLookup: trip.start (DATE '2024-05-01')
++1
++Projection: trip.id, holiday.name
++└─ HashJoin: inner on trip.start = holiday.day
++   ├─ Scan: trip
++   └─ Scan: holiday
++1, 'may day'
++3, 'may day'
++Insert: holiday
++└─ Values: DATE '2025-01-01', 'new year'
++Update: trip (finish=trip.start + 7)
++└─ Scan: trip (trip.finish IS NULL)
++Delete: holiday
++└─ KeyLookup: holiday (DATE '2025-01-01')
++
++> SELECT * FROM holiday WHERE day = '2024-12-25'
++> SELECT * FROM holiday WHERE day = 5
++> SELECT * FROM holiday WHERE day IS NAN
++[plan]> SELECT * FROM trip WHERE start IS NAN
++> SELECT * FROM trip JOIN holiday ON trip.id = holiday.day
++> SELECT * FROM trip ORDER BY finish
++> SELECT start, COUNT(*), MIN(finish), MAX(finish), MAX(finish) - MIN(finish), MIN(start) + 1 FROM trip GROUP BY start
++> SELECT SUM(finish - start), AVG(finish - start) FROM trip
++> SELECT SUM(finish), AVG(finish) FROM trip WHERE finish IS NULL
++> SELECT SUM(finish) FROM trip WHERE FALSE
++---
++IndexLookup: trip.start (NaN)
++3, 2024-05-01, 2024-05-08, NULL
++1, 2024-05-01, 2024-05-10, 100
++2, 2024-12-20, 2025-01-03, 250
++2024-05-01, 2, 2024-05-08, 2024-05-10, 2, 2024-05-02
++2024-12-20, 1, 2025-01-03, 2025-01-03, 0, 2024-12-21
++30, 10
++NULL, NULL
++NULL
++
++!> SELECT * FROM trip WHERE finish IS NAN
++!> SELECT * FROM trip JOIN holiday ON trip.id < holiday.day
++!> SELECT SUM(finish) FROM trip
++!> SELECT AVG(finish + 1) FROM trip
++!> SELECT SUM(DATE '2024-01-01')
++!> SELECT start, SUM(finish) FROM trip GROUP BY start
++!> SELECT id FROM trip WHERE finish
++!> SELECT id FROM trip WHERE finish = '2024-01-01'
++!> SELECT id FROM trip WHERE finish >= cost
++!> INSERT INTO holiday (day, name) VALUES (DATE '2024-12-25', 'dup')
++!> INSERT INTO trip (id, finish) VALUES (9, '2024-03-01')
++!> INSERT INTO trip (id, finish) VALUES (9, 20240301)
++!> INSERT INTO trip (id, cost) VALUES (9, DATE '2024-03-01')
++!> UPDATE trip SET finish = '2024-05-05'
++!> UPDATE trip SET finish = finish - DATE '2024-01-01'
++!> UPDATE trip SET cost = finish + 1
++!> UPDATE trip SET finish = DATE '2024-13-01' WHERE FALSE
++!> INSERT INTO holiday (day, name, seen) VALUES (DATE '2026-01-01', 'a', DATE '2024-01-02'), (DATE '2026-01-02', 'b', DATE '2024-01-02')
++---
++Error: invalid input: IS NAN can't be used with DATE
++Error: invalid input: can't compare 1 and 2024-05-01
++Error: invalid input: SUM can't be used with DATE
++Error: invalid input: AVG can't be used with DATE
++Error: invalid input: SUM can't be used with DATE
++Error: invalid input: SUM can't be used with DATE
++Error: invalid input: filter returned 2024-05-10, expected boolean
++Error: invalid input: can't compare 2024-05-10 and '2024-01-01'
++Error: invalid input: can't compare 2024-05-10 and 100
++Error: invalid input: primary key 2024-12-25 already exists
++Error: invalid input: invalid datatype STRING for DATE column finish
++Error: invalid input: invalid datatype INTEGER for DATE column finish
++Error: invalid input: invalid datatype DATE for INTEGER column cost
++Error: invalid input: invalid datatype STRING for DATE column finish
++Error: invalid input: invalid datatype INTEGER for DATE column finish
++Error: invalid input: invalid datatype DATE for INTEGER column cost
++Error: invalid input: invalid date '2024-13-01'
++Error: invalid input: value 2024-01-02 already in unique column seen
++
++> CREATE TABLE cal (day DATE PRIMARY KEY)
++> CREATE TABLE booking (id INT PRIMARY KEY, d DATE REFERENCES cal)
++> INSERT INTO cal VALUES (DATE '9999-12-31'), (DATE '0001-01-01'), (DATE '2024-01-03'), (DATE '1969-12-31'), (DATE '1970-01-01')
++> SELECT * FROM cal
++> INSERT INTO booking VALUES (1, DATE '2024-01-03'), (2, NULL)
++> UPDATE cal SET day = day + 1 WHERE day = DATE '1970-01-01'
++> SELECT * FROM cal
++> UPDATE holiday SET moved = DEFAULT, seen = day WHERE TRUE
++> SELECT * FROM holiday
++---
++0001-01-01
++1969-12-31
++1970-01-01
++2024-01-03
++9999-12-31
++0001-01-01
++1969-12-31
++1970-01-02
++2024-01-03
++9999-12-31
++2024-05-01, 'may day', 2024-12-26, 2024-05-01
++2024-12-25, 'xmas', 2024-12-26, 2024-12-25
++
++!> INSERT INTO booking VALUES (3, DATE '2024-01-04')
++!> DELETE FROM cal WHERE day = DATE '2024-01-03'
++---
++Error: invalid input: reference 2024-01-04 not in table cal
++Error: invalid input: row referenced by booking.id=1

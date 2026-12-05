@@ -463,7 +463,13 @@ Open that file in a browser to explore the data.
 | `toydb/tasks/<task>/` | The 7 tasks (between_in, case, date, distinct, alter, release, bugfix): `SPEC.md` (+ tier addenda) and the visible golden script |
 | `bench/` | Evaluation harness: workspace builders (`make_run*.py`), graders, run lists, transplant scripts, usage guard, and `bench/workflows/` |
 | `analysis/` | `transcripts.py` (tokens, turns, timings, and isolation audit), `render.py` (HTML report generator), and `notes.json` |
-| `results/`, `meta/`, `logs/` | Per-run JSON grades, workspace metadata, and per-`check.sh` timing logs |
+| `results/`, `meta/`, `logs/` | Per-run JSON grades and grading logs (`results/<run>.log`: full diffs of every failing script), workspace metadata, and per-`check.sh` timing logs |
+| `toydb/tasks/<task>/hidden*/`, `ref/`, `inject/` | The answers: hidden test scripts, reference solutions and the bugfix task's bug injections (see [Hidden tests and reference solutions](#hidden-tests-and-reference-solutions)) |
+| `toydb/tasks/<task>/NOTES*.md`, `sites_t5.json` | Experimenter notes per task and tier: where each change must go, which sites the compiler flags, which fail loudly or silently in Python |
+| `toydb/grade_task.py` | Grades one workspace on one task, as the benchmark did |
+| `run_diffs/<run>.patch` | Every agent's change, as a diff against its starting workspace (478 runs) |
+| `reviews/t5/`, `reviews/t5d/` | Tier 5 and 5d post-run reviews: per-site reach analysis, attribution of the Rust lead, isolation audit |
+| `build_t5d/` | Tier 5d build records: the degradation as patches (`degrade_pass1.patch`, `degrade_pass2.patch`) and the findability and realism audits |
 
 ## Reproducing
 
@@ -474,8 +480,74 @@ The harness was executed via Claude Code workflows (`bench/workflows/`) with pat
 python3 toydb/tiers/<tier>/grade.py <lang> <ws> <scripts-dir>
 ```
 
-Hidden tests and reference solutions are not yet published in this repository (see `HELD_BACK.md`), so
-end-to-end grading requires them.
+To grade a workspace on one task the way the benchmark did (visible and hidden scripts plus the tier's regression
+suite), use `toydb/grade_task.py`, described below.
+
+## Hidden Tests and Reference Solutions
+
+Everything that reveals a correct answer was held back until after the talk and was published on 2026-12-05. That
+includes the hidden tests, the reference solutions, the experimenter notes and every agent's diff. **If you evaluate
+a model trained on data from after that date, it may have seen the answers.** For a clean rerun, write new hidden
+scripts. The `NOTES*.md` files list every site a task must reach, so they are a good starting point.
+
+### What is where
+
+Per task, under `toydb/tasks/<task>/` (between_in, case, date, distinct, alter, release, bugfix):
+
+| Path | What it holds |
+|---|---|
+| `SPEC.md`, `SPEC_t<n>.md` | The task as the agent saw it, plus an addendum where a tier changes it |
+| `visible/` | The one golden script the agent could see |
+| `hidden/` | Tier 1 hidden scripts (SQL) |
+| `hidden_t<n>/sql/`, `hidden_t<n>/cluster/` | Hidden scripts added at tier n. A tier-n run is graded on `hidden/` plus `hidden_t2` … `hidden_t<n>`. `cluster/` scripts run against a 5-node cluster |
+| `ref/t<n>-<lang>.patch` | Reference solution for tier n (`t5d-python.patch` for the degraded base). Two independent references, one per language, agree byte for byte on every script |
+| `ref/STATS.md` | How the patches were made, and the size of each reference change |
+| `inject/t<n>-<lang>.patch` | Bugfix task only: the bug injected into the tier base. The fix is the injection reversed. `inject/alt/` holds an alternative tier-3 injection |
+| `NOTES.md`, `NOTES_t<n>.md` | Experimenter notes: the sites a change must reach at each tier, and for each one whether the Rust compiler flags it, whether Python fails loudly or silently when it is missed, and which script covers it |
+| `sites_t5.json` | Tier 5 site list with one hidden script per site, used for the per-site reach analysis in `reviews/t5/` |
+| `AMENDMENTS.md` | Changes to the hidden tests during the build, with reasons |
+| `prerun_backup/` | Tier 4 hidden scripts before the post-run audit (`toydb/tiers/t4/POSTRUN_AMENDMENTS.md` lists the changes) |
+
+Per tier, under `toydb/tiers/t<n>/`: `EXT*_DESIGN_NOTES.md` and `EXT*_AMENDMENTS.md` (how the extension layers were
+designed and reconciled between the languages), `t4/POSTRUN_AMENDMENTS.md` (the tier-4 test audit) and
+`t5/PRERUN_AUDIT.md` (the tier-5 fairness audit, with the one script it changed in `t5/prerun_audit_backup/`).
+
+### Grading a solution
+
+Build a workspace from the tier base, apply a change, and grade it:
+
+```bash
+# Workspace: a copy of the tier base (tier 5d: toydb/tiers/t5d/python)
+cp -r toydb/tiers/t3/python /tmp/ws
+
+# Apply a reference solution (or your own agent's change)
+patch -d /tmp/ws -p1 < toydb/tasks/case/ref/t3-python.patch
+
+# Grade: prints a per-script report and a JSON summary; exit code 0 on pass, 1 on fail.
+# Full diffs of failing scripts go to /tmp/ws.grade.log
+python3 toydb/grade_task.py t3 python case /tmp/ws
+```
+
+For the bugfix task, apply `inject/t<n>-<lang>.patch` first to create the buggy base. The reference fix is the same
+patch reversed (`patch -R`).
+
+A run passes when it builds, every visible and hidden script passes, and no regression script fails. Rust
+workspaces need a Rust toolchain, and building one takes a few minutes. Grade one workspace at a time: the cluster
+scripts get flaky under load. The benchmark's own grader, `bench/grade_toydb.py`, does the same from a run's metadata
+and also records `check.sh` timings.
+
+### Agent runs
+
+`run_diffs/<run>.patch` holds each agent's final change, including new files, as a diff against the workspace it
+started from. Apply it to a copy of the tier base with `patch -p1` to reproduce the solution, and grade it as above.
+The base is `toydb/tiers/<tier>/<lang>`, or `toydb/tiers/t5d/python` for `t5d_*` runs (grade those as `t5d`). For
+bugfix runs, apply the injection first. All 478 diffs apply cleanly this way.
+
+Run ids read `<prefix>_<task>_<py|rs>_<model><repeat>`. The prefix names the tier: `t1`, `t2`, `t3`; `t2n` (tier 2
+without the hint about cluster scripts); `t3r`, `t4r`, `t5r` (tiers 3–5 with the extension descriptions stripped from the README, three repeats each); `t5d` (degraded
+Python). Models are `hl` (Haiku, low effort), `sm` (Sonnet, medium) and `oh` (Opus, high). The grades are in `results/<run>.json` and the
+failing-script diffs in `results/<run>.log`. The transplant runs (`x12_*`, `x23_*`) are the tier-1 and tier-2 diffs
+applied to the next tier up, so they have no diffs of their own. Agent transcripts are not published.
 
 ## Licence
 

@@ -1,0 +1,1180 @@
+diff --git a/src/pgwire/connection.rs b/src/pgwire/connection.rs
+index 140d2df..716433d 100644
+--- a/src/pgwire/connection.rs
++++ b/src/pgwire/connection.rs
+@@ -833,6 +833,7 @@ fn expression_name(expr: &ast::Expression) -> String {
+         ast::Expression::All
+         | ast::Expression::Literal(_)
+         | ast::Expression::Operator(_)
++        | ast::Expression::Case { .. }
+         | ast::Expression::Parameter(_) => "?column?".to_string(),
+     }
+ }
+diff --git a/src/sql/execution/lint.rs b/src/sql/execution/lint.rs
+index b6ec027..d5f54ea 100644
+--- a/src/sql/execution/lint.rs
++++ b/src/sql/execution/lint.rs
+@@ -509,6 +509,12 @@ fn operands(expr: &ast::Expression) -> Vec<&ast::Expression> {
+             | Not(expr) => vec![expr],
+         },
+         ast::Expression::Function(_, args) => args.iter().collect(),
++        ast::Expression::Case { operand, branches, r#else } => operand
++            .iter()
++            .map(|e| e.as_ref())
++            .chain(branches.iter().flat_map(|(c, r)| [c, r]))
++            .chain(r#else.iter().map(|e| e.as_ref()))
++            .collect(),
+         ast::Expression::All
+         | ast::Expression::Column(..)
+         | ast::Expression::Literal(_)
+diff --git a/src/sql/json.rs b/src/sql/json.rs
+index 42b25f3..cc817c6 100644
+--- a/src/sql/json.rs
++++ b/src/sql/json.rs
+@@ -345,6 +345,26 @@ pub fn expression(expr: &Expression, node: &Node) -> Json {
+         Subtract(lhs, rhs) => ("_ - _", vec![lhs, rhs]),
+ 
+         Like(lhs, rhs) => ("_ LIKE _", vec![lhs, rhs]),
++
++        Case { operand, branches, default } => {
++            let mut op = "CASE".to_string();
++            let mut args: Vec<&Expression> = Vec::new();
++            if let Some(operand) = operand {
++                op += " _";
++                args.push(operand);
++            }
++            for (when, then) in branches {
++                op += " WHEN _ THEN _";
++                args.push(when);
++                args.push(then);
++            }
++            if let Some(default) = default {
++                op += " ELSE _";
++                args.push(default);
++            }
++            op += " END";
++            return operator(&op, args.into_iter(), node);
++        }
+     };
+     operator(op, args.into_iter(), node)
+ }
+diff --git a/src/sql/parser/ast.rs b/src/sql/parser/ast.rs
+index 336d518..377a260 100644
+--- a/src/sql/parser/ast.rs
++++ b/src/sql/parser/ast.rs
+@@ -643,6 +643,13 @@ pub enum Expression {
+     Function(String, Vec<Expression>),
+     /// An operator.
+     Operator(Operator),
++    /// A CASE expression. The operand is None for the searched form. Each
++    /// branch is a (condition or value, result) pair.
++    Case {
++        operand: Option<Box<Expression>>,
++        branches: Vec<(Expression, Expression)>,
++        r#else: Option<Box<Expression>>,
++    },
+     /// A parameter $n of a prepared statement.
+     Parameter(u64),
+ }
+@@ -760,6 +767,12 @@ impl Expression {
+ 
+             Self::Function(_, exprs) => exprs.iter().any(|expr| expr.walk(visitor)),
+ 
++            Self::Case { operand, branches, r#else } => {
++                operand.iter().all(|e| e.walk(visitor))
++                    && branches.iter().all(|(c, r)| c.walk(visitor) && r.walk(visitor))
++                    && r#else.iter().all(|e| e.walk(visitor))
++            }
++
+             Self::All | Self::Column(_, _) | Self::Literal(_) | Self::Parameter(_) => true,
+         }
+     }
+@@ -810,6 +823,19 @@ impl Expression {
+ 
+             Self::Function(_, args) => args.iter().for_each(|arg| arg.collect(visitor, exprs)),
+ 
++            Self::Case { operand, branches, r#else } => {
++                if let Some(operand) = operand {
++                    operand.collect(visitor, exprs);
++                }
++                for (c, r) in branches {
++                    c.collect(visitor, exprs);
++                    r.collect(visitor, exprs);
++                }
++                if let Some(e) = r#else {
++                    e.collect(visitor, exprs);
++                }
++            }
++
+             Self::All | Self::Column(_, _) | Self::Literal(_) | Self::Parameter(_) => {}
+         }
+     }
+@@ -850,6 +876,11 @@ impl Expression {
+             Self::Function(name, args) => {
+                 Self::Function(name, args.into_iter().map(|arg| arg.transform(f)).collect())
+             }
++            Self::Case { operand, branches, r#else } => Self::Case {
++                operand: operand.map(|e| Box::new(e.transform(f))),
++                branches: branches.into_iter().map(|(c, r)| (c.transform(f), r.transform(f))).collect(),
++                r#else: r#else.map(|e| Box::new(e.transform(f))),
++            },
+             expr @ (Self::All | Self::Column(_, _) | Self::Literal(_) | Self::Parameter(_)) => {
+                 expr
+             }
+diff --git a/src/sql/parser/digest.rs b/src/sql/parser/digest.rs
+index 7c10aa8..5941bc7 100644
+--- a/src/sql/parser/digest.rs
++++ b/src/sql/parser/digest.rs
+@@ -352,6 +352,9 @@ fn expression(expr: &Expression) -> String {
+         Expression::Function(name, args) => {
+             return format!("{}({})", format_ident(name), expressions(args));
+         }
++        Expression::Case { operand, branches, r#else } => {
++            return case(operand, branches, r#else, expression);
++        }
+         Expression::Operator(op) => op,
+     };
+ 
+@@ -391,6 +394,26 @@ fn expression(expr: &Expression) -> String {
+     }
+ }
+ 
++/// Formats a CASE expression, with the given expression formatter.
++pub(super) fn case(
++    operand: &Option<Box<Expression>>,
++    branches: &[(Expression, Expression)],
++    r#else: &Option<Box<Expression>>,
++    fmt: fn(&Expression) -> String,
++) -> String {
++    let mut text = "CASE".to_string();
++    if let Some(operand) = operand {
++        text += &format!(" {}", fmt(operand));
++    }
++    for (when, then) in branches {
++        text += &format!(" WHEN {} THEN {}", fmt(when), fmt(then));
++    }
++    if let Some(e) = r#else {
++        text += &format!(" ELSE {}", fmt(e));
++    }
++    text + " END"
++}
++
+ /// Formats a left-associative infix operator.
+ fn infix(lhs: &Expression, op: &str, rhs: &Expression, precedence: u8) -> String {
+     format!("{} {op} {}", operand(lhs, precedence), operand(rhs, precedence + 1))
+@@ -424,6 +447,7 @@ pub(super) fn precedence(expr: &Expression) -> u8 {
+         | Expression::Column(_, _)
+         | Expression::Literal(_)
+         | Expression::Parameter(_)
++        | Expression::Case { .. }
+         | Expression::Function(_, _) => 11,
+         Expression::Operator(op) => match op {
+             Or(_, _) => 1,
+diff --git a/src/sql/parser/format.rs b/src/sql/parser/format.rs
+index e4b74dd..7bfd9a2 100644
+--- a/src/sql/parser/format.rs
++++ b/src/sql/parser/format.rs
+@@ -28,7 +28,7 @@ use super::ast::{
+     Check, Column, Describe, Direction, ExportFormat, Expression, From, Grant, ImportFormat,
+     JoinType, Literal, Operator, Statement, create_table_items,
+ };
+-use super::digest::{is_value, precedence};
++use super::digest::{case, is_value, precedence};
+ use super::{Lexer, Token};
+ use crate::sql::types::Value;
+ 
+@@ -69,6 +69,9 @@ pub fn expression(expr: &Expression) -> String {
+             return format!("{}({})", ident(name), expressions(args));
+         }
+         Expression::Parameter(n) => return format!("${n}"),
++        Expression::Case { operand, branches, r#else } => {
++            return case(operand, branches, r#else, expression);
++        }
+         Expression::Operator(op) => op,
+     };
+ 
+diff --git a/src/sql/parser/lexer.rs b/src/sql/parser/lexer.rs
+index 87bc3d3..d6393bb 100644
+--- a/src/sql/parser/lexer.rs
++++ b/src/sql/parser/lexer.rs
+@@ -99,6 +99,7 @@ pub enum Keyword {
+     Bool,
+     Boolean,
+     By,
++    Case,
+     Changes,
+     Check,
+     Commit,
+@@ -113,6 +114,8 @@ pub enum Keyword {
+     Describe,
+     Double,
+     Drop,
++    Else,
++    End,
+     Estimate,
+     Execute,
+     Exists,
+@@ -179,6 +182,7 @@ pub enum Keyword {
+     Superuser,
+     System,
+     Table,
++    Then,
+     Text,
+     Time,
+     To,
+@@ -193,6 +197,7 @@ pub enum Keyword {
+     Varchar,
+     View,
+     Views,
++    When,
+     Where,
+     With,
+     Write,
+@@ -216,6 +221,7 @@ impl TryFrom<&str> for Keyword {
+             "bool" => Self::Bool,
+             "boolean" => Self::Boolean,
+             "by" => Self::By,
++            "case" => Self::Case,
+             "changes" => Self::Changes,
+             "check" => Self::Check,
+             "commit" => Self::Commit,
+@@ -230,6 +236,8 @@ impl TryFrom<&str> for Keyword {
+             "describe" => Self::Describe,
+             "double" => Self::Double,
+             "drop" => Self::Drop,
++            "else" => Self::Else,
++            "end" => Self::End,
+             "estimate" => Self::Estimate,
+             "execute" => Self::Execute,
+             "exists" => Self::Exists,
+@@ -297,6 +305,7 @@ impl TryFrom<&str> for Keyword {
+             "system" => Self::System,
+             "table" => Self::Table,
+             "text" => Self::Text,
++            "then" => Self::Then,
+             "time" => Self::Time,
+             "to" => Self::To,
+             "transaction" => Self::Transaction,
+@@ -310,6 +319,7 @@ impl TryFrom<&str> for Keyword {
+             "varchar" => Self::Varchar,
+             "view" => Self::View,
+             "views" => Self::Views,
++            "when" => Self::When,
+             "where" => Self::Where,
+             "with" => Self::With,
+             "write" => Self::Write,
+@@ -331,6 +341,7 @@ impl Display for Keyword {
+             Self::Bool => "BOOL",
+             Self::Boolean => "BOOLEAN",
+             Self::By => "BY",
++            Self::Case => "CASE",
+             Self::Changes => "CHANGES",
+             Self::Check => "CHECK",
+             Self::Commit => "COMMIT",
+@@ -345,6 +356,8 @@ impl Display for Keyword {
+             Self::Describe => "DESCRIBE",
+             Self::Double => "DOUBLE",
+             Self::Drop => "DROP",
++            Self::Else => "ELSE",
++            Self::End => "END",
+             Self::Estimate => "ESTIMATE",
+             Self::Execute => "EXECUTE",
+             Self::Exists => "EXISTS",
+@@ -412,6 +425,7 @@ impl Display for Keyword {
+             Self::System => "SYSTEM",
+             Self::Table => "TABLE",
+             Self::Text => "TEXT",
++            Self::Then => "THEN",
+             Self::Time => "TIME",
+             Self::To => "TO",
+             Self::Transaction => "TRANSACTION",
+@@ -425,6 +439,7 @@ impl Display for Keyword {
+             Self::Varchar => "VARCHAR",
+             Self::View => "VIEW",
+             Self::Views => "VIEWS",
++            Self::When => "WHEN",
+             Self::Where => "WHERE",
+             Self::With => "WITH",
+             Self::Write => "WRITE",
+@@ -434,7 +449,7 @@ impl Display for Keyword {
+ 
+ impl Keyword {
+     /// All keywords.
+-    pub const ALL: [Keyword; 106] = [
++    pub const ALL: [Keyword; 111] = [
+         Self::Analyze,
+         Self::And,
+         Self::As,
+@@ -444,6 +459,7 @@ impl Keyword {
+         Self::Bool,
+         Self::Boolean,
+         Self::By,
++        Self::Case,
+         Self::Changes,
+         Self::Check,
+         Self::Commit,
+@@ -458,6 +474,8 @@ impl Keyword {
+         Self::Describe,
+         Self::Double,
+         Self::Drop,
++        Self::Else,
++        Self::End,
+         Self::Estimate,
+         Self::Execute,
+         Self::Exists,
+@@ -525,6 +543,7 @@ impl Keyword {
+         Self::System,
+         Self::Table,
+         Self::Text,
++        Self::Then,
+         Self::Time,
+         Self::To,
+         Self::Transaction,
+@@ -538,6 +557,7 @@ impl Keyword {
+         Self::Varchar,
+         Self::View,
+         Self::Views,
++        Self::When,
+         Self::Where,
+         Self::With,
+         Self::Write,
+diff --git a/src/sql/parser/parser.rs b/src/sql/parser/parser.rs
+index 21194c5..6718de0 100644
+--- a/src/sql/parser/parser.rs
++++ b/src/sql/parser/parser.rs
+@@ -1072,6 +1072,31 @@ impl Parser<'_> {
+                 ast::Expression::Function(name, args)
+             }
+ 
++            // CASE expression.
++            Token::Keyword(Keyword::Case) => {
++                let operand = match self.peek()? {
++                    Some(Token::Keyword(Keyword::When)) => None,
++                    _ => Some(Box::new(self.parse_expression()?)),
++                };
++                let mut branches = Vec::new();
++                loop {
++                    self.expect(Keyword::When.into())?;
++                    let when = self.parse_expression()?;
++                    self.expect(Keyword::Then.into())?;
++                    let then = self.parse_expression()?;
++                    branches.push((when, then));
++                    if self.peek()? != Some(&Token::Keyword(Keyword::When)) {
++                        break;
++                    }
++                }
++                let r#else = match self.next_is(Keyword::Else.into()) {
++                    true => Some(Box::new(self.parse_expression()?)),
++                    false => None,
++                };
++                self.expect(Keyword::End.into())?;
++                ast::Expression::Case { operand, branches, r#else }
++            }
++
+             // Column name, either qualified as table.column or unqualified.
+             Token::Ident(table) if self.next_is(Token::Period) => {
+                 ast::Expression::Column(Some(table), self.next_ident()?)
+diff --git a/src/sql/planner/describe.rs b/src/sql/planner/describe.rs
+index 78c7687..7ece552 100644
+--- a/src/sql/planner/describe.rs
++++ b/src/sql/planner/describe.rs
+@@ -169,6 +169,18 @@ pub fn datatype(expr: &Expression, node: &Node) -> Option<DataType> {
+         },
+         Factorial(expr) => may_return(expr, &[Integer], node).then_some(Integer),
+         SquareRoot(expr) => may_return(expr, &[Integer, Float], node).then_some(Float),
++
++        // The common type of the results, ignoring NULL constants.
++        Case { branches, default, .. } => {
++            let mut types = branches
++                .iter()
++                .map(|(_, then)| then)
++                .chain(default.iter().map(|e| e.as_ref()))
++                .filter(|expr| !is_null(expr))
++                .map(|expr| datatype(expr, node));
++            let first = types.next().flatten()?;
++            types.all(|t| t == Some(first)).then_some(first)
++        }
+     }
+ }
+ 
+@@ -201,6 +213,13 @@ pub fn nullable(expr: &Expression, node: &Node) -> bool {
+         | Negate(expr)
+         | Not(expr)
+         | SquareRoot(expr) => nullable(expr, node),
++
++        Case { branches, default, .. } => match default {
++            Some(default) => {
++                nullable(default, node) || branches.iter().any(|(_, then)| nullable(then, node))
++            }
++            None => true,
++        },
+     }
+ }
+ 
+diff --git a/src/sql/planner/planner.rs b/src/sql/planner/planner.rs
+index a5b8439..23656bd 100644
+--- a/src/sql/planner/planner.rs
++++ b/src/sql/planner/planner.rs
+@@ -650,6 +650,20 @@ impl<'a, C: Catalog> Planner<'a, C> {
+                 ("sqrt", 1) => SquareRoot(build(Box::new(args.remove(0)))?),
+                 (name, n) => return errinput!("unknown function {name} with {n} arguments"),
+             },
++            ast::Expression::Case { operand, branches, r#else } => {
++                let operand = operand.map(build).transpose()?;
++                let branches = branches
++                    .into_iter()
++                    .map(|(when, then)| {
++                        Ok((
++                            Self::build_expression(when, scope)?,
++                            Self::build_expression(then, scope)?,
++                        ))
++                    })
++                    .collect::<Result<_>>()?;
++                let default = r#else.map(build).transpose()?;
++                Case { operand, branches, default }
++            }
+             ast::Expression::Operator(op) => match op {
+                 ast::Operator::And(lhs, rhs) => And(build(lhs)?, build(rhs)?),
+                 ast::Operator::Not(expr) => Not(build(expr)?),
+diff --git a/src/sql/testscripts/ext5/sys_language b/src/sql/testscripts/ext5/sys_language
+index a9801e5..536cc18 100644
+--- a/src/sql/testscripts/ext5/sys_language
++++ b/src/sql/testscripts/ext5/sys_language
+@@ -29,6 +29,7 @@ toydb_keywords.word, toydb_keywords.category
+ 'BOOL', 'type'
+ 'BOOLEAN', 'type'
+ 'BY', 'reserved'
++'CASE', 'reserved'
+ 'CHANGES', 'reserved'
+ 'CHECK', 'reserved'
+ 'COMMIT', 'statement'
+@@ -43,6 +44,8 @@ toydb_keywords.word, toydb_keywords.category
+ 'DESCRIBE', 'statement'
+ 'DOUBLE', 'type'
+ 'DROP', 'statement'
++'ELSE', 'reserved'
++'END', 'reserved'
+ 'ESTIMATE', 'statement'
+ 'EXECUTE', 'statement'
+ 'EXISTS', 'reserved'
+@@ -110,6 +113,7 @@ toydb_keywords.word, toydb_keywords.category
+ 'SYSTEM', 'reserved'
+ 'TABLE', 'reserved'
+ 'TEXT', 'type'
++'THEN', 'reserved'
+ 'TIME', 'reserved'
+ 'TO', 'reserved'
+ 'TRANSACTION', 'reserved'
+@@ -123,6 +127,7 @@ toydb_keywords.word, toydb_keywords.category
+ 'VARCHAR', 'type'
+ 'VIEW', 'reserved'
+ 'VIEWS', 'reserved'
++'WHEN', 'reserved'
+ 'WHERE', 'reserved'
+ 'WITH', 'reserved'
+ 'WRITE', 'reserved'
+@@ -132,7 +137,7 @@ toydb_keywords.word, toydb_keywords.category
+ ---
+ 'literal', 5
+ 'operator', 5
+-'reserved', 61
++'reserved', 66
+ 'statement', 26
+ 'type', 9
+ 'AND'
+diff --git a/src/sql/testscripts/ext5/sys_queries b/src/sql/testscripts/ext5/sys_queries
+index d0bac81..d387752 100644
+--- a/src/sql/testscripts/ext5/sys_queries
++++ b/src/sql/testscripts/ext5/sys_queries
+@@ -34,7 +34,7 @@ Projection: wide.n
+ > SELECT count(*) FROM toydb_keywords
+ ---
+ 'none'
+-106
++111
+ 
+ # Statements other than queries fail as for a name that is not a table.
+ !> INSERT INTO toydb_tables VALUES ('x', 'admin', 'id', 1, 0, 0)
+diff --git a/src/sql/types/expression.rs b/src/sql/types/expression.rs
+index 7312de1..dc796ce 100644
+--- a/src/sql/types/expression.rs
++++ b/src/sql/types/expression.rs
+@@ -61,6 +61,17 @@ pub enum Expression {
+ 
+     // a LIKE b: checks if a string matches a pattern.
+     Like(Box<Expression>, Box<Expression>),
++
++    /// CASE expression, in the searched form (no operand: branches are
++    /// (condition, result)) or the simple form (branches are (value, result),
++    /// compared with the operand using =). Evaluated lazily.
++    ///
++    /// Optimizers treat it as opaque: transform() doesn't descend into it.
++    Case {
++        operand: Option<Box<Expression>>,
++        branches: Vec<(Expression, Expression)>,
++        default: Option<Box<Expression>>,
++    },
+ }
+ 
+ impl Expression {
+@@ -204,6 +215,40 @@ impl Expression {
+                 (String(_), Null) | (Null, String(_)) | (Null, Null) => Null,
+                 (lhs, rhs) => return errinput!("can't LIKE {lhs} and {rhs}"),
+             },
++
++            // CASE. Evaluates the operand, then the conditions or values in
++            // order until one matches, and then only the matching result.
++            Self::Case { operand, branches, default } => {
++                let operand = operand.as_ref().map(|o| o.evaluate(row)).transpose()?;
++                for (when, then) in branches {
++                    let hit = match &operand {
++                        None => match when.evaluate(row)? {
++                            Boolean(b) => b,
++                            Null => false,
++                            value => {
++                                return errinput!(
++                                    "CASE condition returned {value}, expected boolean"
++                                );
++                            }
++                        },
++                        Some(operand) => {
++                            let value = when.evaluate(row)?;
++                            let equal = Self::Equal(
++                                Self::Constant(operand.clone()).into(),
++                                Self::Constant(value).into(),
++                            );
++                            equal.evaluate(None)? == Boolean(true)
++                        }
++                    };
++                    if hit {
++                        return then.evaluate(row);
++                    }
++                }
++                match default {
++                    Some(default) => default.evaluate(row)?,
++                    None => Null,
++                }
++            }
+         })
+     }
+ 
+@@ -234,6 +279,12 @@ impl Expression {
+             | Self::Not(expr)
+             | Self::SquareRoot(expr) => expr.walk(visitor),
+ 
++            Self::Case { operand, branches, default } => {
++                operand.iter().all(|e| e.walk(visitor))
++                    && branches.iter().all(|(c, r)| c.walk(visitor) && r.walk(visitor))
++                    && default.iter().all(|e| e.walk(visitor))
++            }
++
+             Self::Constant(_) | Self::Column(_) => true,
+         }
+     }
+@@ -247,14 +298,35 @@ impl Expression {
+ 
+     /// Transforms the expression by recursively applying the given closures
+     /// depth-first to each node before/after descending.
++    ///
++    /// CASE expressions are opaque: the closures are applied to the CASE node
++    /// itself, but never to anything inside it.
+     pub fn transform(
++        self,
++        before: &impl Fn(Self) -> Result<Self>,
++        after: &impl Fn(Self) -> Result<Self>,
++    ) -> Result<Self> {
++        self.transform_inner(before, after, false)
++    }
++
++    /// Like transform(), but also descends into CASE expressions.
++    pub fn transform_all(
++        self,
++        before: &impl Fn(Self) -> Result<Self>,
++        after: &impl Fn(Self) -> Result<Self>,
++    ) -> Result<Self> {
++        self.transform_inner(before, after, true)
++    }
++
++    fn transform_inner(
+         mut self,
+         before: &impl Fn(Self) -> Result<Self>,
+         after: &impl Fn(Self) -> Result<Self>,
++        into_case: bool,
+     ) -> Result<Self> {
+         // Helper for transforming boxed expressions.
+         let xform = |mut expr: Box<Expression>| -> Result<Box<Expression>> {
+-            *expr = expr.transform(before, after)?;
++            *expr = expr.transform_inner(before, after, into_case)?;
+             Ok(expr)
+         };
+ 
+@@ -280,7 +352,22 @@ impl Expression {
+             Self::Negate(expr) => Self::Negate(xform(expr)?),
+             Self::Not(expr) => Self::Not(xform(expr)?),
+ 
+-            expr @ (Self::Constant(_) | Self::Column(_)) => expr,
++            Self::Case { operand, branches, default } if into_case => {
++                let operand = operand.map(xform).transpose()?;
++                let branches = branches
++                    .into_iter()
++                    .map(|(c, r)| {
++                        Ok((
++                            c.transform_inner(before, after, into_case)?,
++                            r.transform_inner(before, after, into_case)?,
++                        ))
++                    })
++                    .collect::<Result<_>>()?;
++                let default = default.map(xform).transpose()?;
++                Self::Case { operand, branches, default }
++            }
++
++            expr @ (Self::Constant(_) | Self::Column(_) | Self::Case { .. }) => expr,
+         };
+         self = after(self)?;
+         Ok(self)
+@@ -426,7 +513,7 @@ impl Expression {
+             Expression::Column(i) if i == from => Expression::Column(to),
+             expr => expr,
+         };
+-        self.transform(&|e| Ok(xform(e)), &Ok).unwrap() // infallible
++        self.transform_all(&|e| Ok(xform(e)), &Ok).unwrap() // infallible
+     }
+ 
+     /// Shifts column references by the given amount (can be negative).
+@@ -435,7 +522,7 @@ impl Expression {
+             Expression::Column(i) => Expression::Column((i as isize + diff) as usize),
+             expr => expr,
+         };
+-        self.transform(&|e| Ok(xform(e)), &Ok).unwrap() // infallible
++        self.transform_all(&|e| Ok(xform(e)), &Ok).unwrap() // infallible
+     }
+ }
+ 
+@@ -499,6 +586,22 @@ impl<'a> Display for ExpressionDisplay<'a> {
+             Subtract(lhs, rhs) => write!(f, "{} - {}", group(lhs), group(rhs))?,
+ 
+             Like(lhs, rhs) => write!(f, "{} LIKE {}", group(lhs), group(rhs))?,
++
++            Case { operand, branches, default } => {
++                // The parts are never grouped.
++                let part = |expr: &'a Expression| ExpressionDisplay::new(expr, self.node, 0);
++                write!(f, "CASE")?;
++                if let Some(operand) = operand {
++                    write!(f, " {}", part(operand))?;
++                }
++                for (when, then) in branches {
++                    write!(f, " WHEN {} THEN {}", part(when), part(then))?;
++                }
++                if let Some(default) = default {
++                    write!(f, " ELSE {}", part(default))?;
++                }
++                write!(f, " END")?;
++            }
+         }
+ 
+         if precedence < self.parent_precedence {
+@@ -519,7 +622,7 @@ impl<'a> ExpressionDisplay<'a> {
+     fn precedence(expr: &Expression) -> u8 {
+         use Expression::*;
+         match expr {
+-            Column(_) | Constant(_) | SquareRoot(_) => 11,
++            Column(_) | Constant(_) | SquareRoot(_) | Case { .. } => 11,
+             Identity(_) | Negate(_) => 10,
+             Factorial(_) => 9,
+             Exponentiate(_, _) => 8,
+diff --git a/tests/scripts/ext5/sys_cluster b/tests/scripts/ext5/sys_cluster
+index edf0707..1f3555b 100644
+--- a/tests/scripts/ext5/sys_cluster
++++ b/tests/scripts/ext5/sys_cluster
+@@ -36,6 +36,6 @@ c1: 'u'
+ c2: 't'
+ c3: 't', 'id'
+ c3: 'u', 'k'
+-c2: 106, 'ANALYZE', 'WRITE'
++c2: 111, 'ANALYZE', 'WRITE'
+ c3: 'aggregate', 5
+ c3: 'scalar', 1
+diff --git a/src/sql/testscripts/task/case_extra b/src/sql/testscripts/task/case_extra
+new file mode 100644
+index 0000000..c245a0c
+--- /dev/null
++++ b/src/sql/testscripts/task/case_extra
+@@ -0,0 +1,478 @@
++> CREATE TABLE t (id INT PRIMARY KEY, g STRING INDEX, v INT)
++---
++ok
++
++> INSERT INTO t VALUES (1, 'a', 10), (2, 'a', 20), (3, 'b', 30), (4, 'b', NULL)
++---
++ok
++
++> SELECT CASE WHEN TRUE THEN 1 END + 1, -CASE WHEN TRUE THEN 1 END, CASE WHEN TRUE THEN 3 END!, CASE WHEN FALSE THEN 1 END IS NULL, 10 * CASE WHEN FALSE THEN 1 ELSE 2 END
++---
++2, -1, 6, TRUE, 20
++
++> SELECT CASE 1 WHEN 1.0 THEN 'eq' END, CASE 0.0 WHEN -0.0 THEN 'zero' END, CASE 2 > 1 WHEN TRUE THEN 'yes' ELSE 'no' END, CASE NAN WHEN NAN THEN 'nan' ELSE 'other' END
++---
++'eq', 'zero', 'yes', 'other'
++
++> SELECT CASE NULL WHEN NULL THEN 'null' ELSE 'other' END, CASE 1 WHEN NULL THEN 'a' WHEN 1 THEN 'b' END
++---
++'other', 'b'
++
++!> SELECT CASE 1 WHEN 'a' THEN 1 END
++---
++Error: invalid input: can't compare 1 and 'a'
++
++!> SELECT CASE 'a' WHEN 1 THEN 1 END
++---
++Error: invalid input: can't compare 'a' and 1
++
++!> SELECT CASE TRUE WHEN 1 THEN 'x' ELSE 'y' END
++---
++Error: invalid input: can't compare TRUE and 1
++
++> SELECT CASE NULL WHEN 'a' THEN 1 WHEN 2 THEN 2 ELSE 4 END
++---
++4
++
++!> SELECT CASE 1 / 0 WHEN 1 THEN 1 END
++---
++Error: invalid input: can't divide by zero
++
++!> SELECT CASE NULL WHEN 1 / 0 THEN 'a' ELSE 'b' END
++---
++Error: invalid input: can't divide by zero
++
++!> SELECT CASE WHEN 1 THEN 'a' END
++---
++Error: invalid input: CASE condition returned 1, expected boolean
++
++!> SELECT CASE WHEN 'true' THEN 'a' END
++---
++Error: invalid input: CASE condition returned 'true', expected boolean
++
++!> SELECT CASE WHEN 0.0 THEN 'a' END
++---
++Error: invalid input: CASE condition returned 0.0, expected boolean
++
++!> SELECT CASE WHEN 1 + 1 THEN 'a' END
++---
++Error: invalid input: CASE condition returned 2, expected boolean
++
++> SELECT CASE WHEN TRUE THEN 'ok' WHEN 1 THEN 'bad' END, CASE 1 WHEN 1 THEN 'x' WHEN 'two' THEN 'y' END
++---
++'ok', 'x'
++
++!> SELECT CASE 2 WHEN 1 THEN 'x' WHEN 'two' THEN 'y' END
++---
++Error: invalid input: can't compare 2 and 'two'
++
++!> SELECT CASE WHEN TRUE THEN 1 / 0 ELSE 1 END
++---
++Error: invalid input: can't divide by zero
++
++> SELECT CASE WHEN id > 0 THEN 'pos' ELSE 1 / 0 END FROM t
++---
++'pos'
++'pos'
++'pos'
++'pos'
++
++!> SELECT CASE WHEN id > 3 THEN 'pos' ELSE 1 / 0 END FROM t
++---
++Error: invalid input: can't divide by zero
++
++> SELECT CASE WHEN id > 0 THEN 'pos' ELSE 1 / 0 END FROM t WHERE id > 100
++---
++ok
++
++!> SELECT CASE WHEN TRUE THEN 1 / 0 END FROM t WHERE id > 100
++---
++Error: invalid input: can't divide by zero
++
++!> SELECT id FROM t WHERE id > 100 AND 1 / 0 = 1
++---
++Error: invalid input: can't divide by zero
++
++> SELECT CASE WHEN COUNT(v) = 0 THEN 0 ELSE SUM(id) / COUNT(v) END FROM t
++---
++3
++
++> SELECT g, CASE g WHEN 'a' THEN SUM(v) WHEN 'b' THEN COUNT(*) END FROM t GROUP BY g
++---
++'a', 30
++'b', 2
++
++> SELECT CASE WHEN v < 15 THEN 'low' ELSE 'high' END, COUNT(*) FROM t GROUP BY CASE WHEN v < 15 THEN 'low' ELSE 'high' END
++---
++'high', 3
++'low', 1
++
++> SELECT COUNT(CASE WHEN v > 10 THEN 1 END), SUM(CASE WHEN v > 10 THEN 1 ELSE 0 END) FROM t
++---
++2, 2
++
++> SELECT id FROM t ORDER BY CASE g WHEN 'b' THEN 0 WHEN 'a' THEN 1 ELSE 2 END, id DESC
++---
++4
++3
++2
++1
++
++> SELECT g FROM t GROUP BY g ORDER BY CASE WHEN SUM(v) IS NULL THEN 0 ELSE 1 END, MAX(id) DESC
++---
++'b'
++'a'
++
++> SELECT id FROM t LIMIT CASE WHEN TRUE THEN 2 ELSE 1 / 0 END OFFSET CASE WHEN TRUE THEN 1 END
++---
++2
++3
++
++!> SELECT CASE WHEN x > 1 THEN 1 END FROM t
++---
++Error: invalid input: unknown column x
++
++!> SELECT CASE WHEN TRUE THEN 1 WHEN id = 1 THEN t.x END FROM t
++---
++Error: invalid input: unknown column t.x
++
++!> SELECT id FROM t ORDER BY CASE WHEN TRUE THEN 1 ELSE u.v END
++---
++Error: invalid input: unknown table u
++
++!> SELECT CASE WHEN TRUE THEN 1 ELSE v END
++---
++Error: invalid input: expression must be constant, found column v
++
++!> SELECT SUM(CASE WHEN COUNT(*) > 1 THEN 1 END) FROM t
++---
++Error: invalid input: aggregate functions can't be nested
++
++!> SELECT CASE WHEN v > 1 THEN COUNT(*) END FROM t
++---
++Error: invalid input: column v must be used in an aggregate or GROUP BY expression
++
++!> SELECT CASE WHEN v < 15 THEN 'low' END, COUNT(*) FROM t GROUP BY CASE WHEN v < 15 THEN 'low' ELSE 'high' END
++---
++Error: invalid input: column v must be used in an aggregate or GROUP BY expression
++
++!> SELECT id FROM t HAVING CASE WHEN id > 1 THEN TRUE END
++---
++Error: invalid input: HAVING requires GROUP BY or aggregate function
++
++!> SELECT id FROM t WHERE CASE WHEN v > 10 THEN 1 ELSE 0 END
++---
++Error: invalid input: filter returned 0, expected boolean
++
++!> SELECT id FROM t WHERE CASE WHEN TRUE THEN 'yes' END
++---
++Error: invalid input: filter returned 'yes', expected boolean
++
++> SELECT id FROM t WHERE id = CASE g WHEN 'b' THEN 3 ELSE 1 END
++---
++1
++3
++
++> SELECT id FROM t WHERE CASE WHEN id = 1 THEN TRUE WHEN id = 3 THEN TRUE END
++---
++1
++3
++
++!> SELECT CASE END
++---
++Error: invalid input: expected expression atom, found END
++
++!> SELECT CASE 1 END
++---
++Error: invalid input: expected token WHEN, found END
++
++!> SELECT CASE 1 ELSE 2 END
++---
++Error: invalid input: expected token WHEN, found ELSE
++
++!> SELECT CASE WHEN TRUE END
++---
++Error: invalid input: expected token THEN, found END
++
++!> SELECT CASE WHEN THEN 1 END
++---
++Error: invalid input: expected expression atom, found THEN
++
++!> SELECT CASE WHEN TRUE THEN 1 2 END
++---
++Error: invalid input: expected token END, found 2
++
++!> SELECT CASE WHEN TRUE THEN 1 ELSE 2 WHEN FALSE THEN 3 END
++---
++Error: invalid input: expected token END, found WHEN
++
++!> SELECT CASE WHEN TRUE THEN 1 ELSE 2, 3 END
++---
++Error: invalid input: expected token END, found ,
++
++!> SELECT (CASE WHEN TRUE THEN 1) END
++---
++Error: invalid input: expected token END, found )
++
++!> SELECT CASE 1 WHEN 1 THEN 2 ELSE 3 FROM t
++---
++Error: invalid input: expected token END, found FROM
++
++!> SELECT CASE WHEN TRUE THEN 1
++---
++Error: invalid input: unexpected end of input
++
++!> SELECT WHEN TRUE THEN 1 END
++---
++Error: invalid input: expected expression atom, found WHEN
++
++!> SELECT 1 END
++---
++Error: invalid input: unexpected token END
++
++!> CREATE TABLE x (id INT PRIMARY KEY, end INT)
++---
++Error: invalid input: expected identifier, got END
++
++!> CREATE TABLE case (id INT PRIMARY KEY)
++---
++Error: invalid input: expected identifier, got CASE
++
++> CREATE TABLE "case" (id INT PRIMARY KEY, "when" INT, "then" STRING, "else" STRING, "end" INT)
++---
++ok
++
++> INSERT INTO "case" VALUES (1, 1, 'a', 'b', 2), (2, 2, 'a', 'b', 3)
++---
++ok
++
++> SELECT CASE "when" WHEN 1 THEN "then" ELSE "else" END FROM "case"
++---
++'a'
++'b'
++
++schema "case"
++---
++CREATE TABLE "case" (
++  id INTEGER PRIMARY KEY,
++  "when" INTEGER DEFAULT NULL,
++  "then" STRING DEFAULT NULL,
++  "else" STRING DEFAULT NULL,
++  "end" INTEGER DEFAULT NULL
++)
++
++> CREATE TABLE d (id INT PRIMARY KEY, kind STRING DEFAULT CASE WHEN 1 > 2 THEN 'vip' ELSE 'std' END, x INT)
++---
++ok
++
++!> CREATE TABLE e (id INT PRIMARY KEY, x INT DEFAULT CASE WHEN id > 1 THEN 1 END)
++---
++Error: invalid input: expression must be constant, found column id
++
++schema d
++---
++CREATE TABLE d (
++  id INTEGER PRIMARY KEY,
++  kind STRING DEFAULT 'std',
++  x INTEGER DEFAULT NULL
++)
++
++> UPDATE t SET v = CASE WHEN v IS NULL THEN 0 ELSE v + 1 END WHERE CASE id WHEN 4 THEN TRUE ELSE FALSE END
++---
++ok
++
++!> UPDATE t SET v = CASE id WHEN 3 THEN 'three' ELSE 7 END
++---
++Error: invalid input: invalid datatype STRING for INTEGER column v
++
++> INSERT INTO d (id, x) VALUES (CASE WHEN TRUE THEN 9 ELSE 1 / 0 END, CASE 1 WHEN 2 THEN 0 END)
++---
++ok
++
++> SELECT * FROM d
++---
++9, 'std', NULL
++
++[plan]> INSERT INTO t VALUES (9, CASE WHEN TRUE THEN 'z' ELSE 1 / 0 END, CASE 1 WHEN 2 THEN 0 END)
++---
++Insert: t
++└─ Values: 9, 'z', NULL
++
++[plan]> SELECT CASE WHEN TRUE THEN 1 ELSE 1 / 0 END, CASE 2 WHEN 1 THEN 'one' WHEN 2 THEN 'two' END
++---
++Projection: 1, 'two'
++└─ Values: blank row
++1, 'two'
++
++[plan]> SELECT id, CASE WHEN 1 + 1 = 2 THEN 'two' END, 1 + CASE 3 WHEN 3 THEN 10 END, v + CASE WHEN FALSE THEN 1 ELSE 2 END FROM t WHERE id = 1
++---
++Projection: t.id, 'two', 11, t.v + 2
++└─ KeyLookup: t (1)
++1, 'two', 11, 12
++
++[plan]> SELECT * FROM t WHERE id = CASE WHEN TRUE THEN 2 ELSE 3 END
++---
++KeyLookup: t (2)
++2, 'a', 20
++
++[plan]> SELECT * FROM t WHERE g = CASE 1 WHEN 1 THEN 'b' END
++---
++IndexLookup: t.g ('b')
++3, 'b', 30
++4, 'b', 0
++
++[plan]> SELECT * FROM t WHERE CASE WHEN FALSE THEN TRUE END
++---
++Nothing
++
++[plan]> SELECT id FROM t WHERE CASE WHEN 1 < 2 THEN TRUE END
++---
++Projection: t.id
++└─ Scan: t
++1
++2
++3
++4
++9
++
++[plan]> SELECT id FROM t WHERE v > 15 AND CASE WHEN TRUE THEN TRUE ELSE FALSE END
++---
++Projection: t.id
++└─ Scan: t (t.v > 15)
++2
++3
++
++[plan]> SELECT CASE WHEN id > 1 - 1 THEN 1 + 1 ELSE 1 / 0 END FROM t
++---
++Projection: CASE WHEN t.id > 1 - 1 THEN 1 + 1 ELSE 1 / 0 END
++└─ Scan: t
++2
++2
++2
++2
++2
++
++[plan]> SELECT CASE 1 + 1 WHEN id THEN 2 * 3 WHEN 2 THEN 0 END, CASE WHEN TRUE THEN id ELSE 0 END FROM t
++---
++Projection: CASE 1 + 1 WHEN t.id THEN 2 * 3 WHEN 2 THEN 0 END, CASE WHEN TRUE THEN t.id ELSE 0 END
++└─ Scan: t
++0, 1
++6, 2
++0, 3
++0, 4
++0, 9
++
++[plan]> SELECT CASE WHEN v > 10 THEN CASE WHEN TRUE THEN 1 END WHEN TRUE AND FALSE THEN 2 END FROM t
++---
++Projection: CASE WHEN t.v > 10 THEN CASE WHEN TRUE THEN 1 END WHEN TRUE AND FALSE THEN 2 END
++└─ Scan: t
++NULL
++1
++1
++NULL
++NULL
++
++[plan]> SELECT CASE WHEN v > 10 THEN 1 ELSE 0 END + (2 + 3), 2 * 3 = 6 AND CASE WHEN v > 2 * 5 THEN TRUE END FROM t
++---
++Projection: CASE WHEN t.v > 10 THEN 1 ELSE 0 END + 5, CASE WHEN t.v > 2 * 5 THEN TRUE END
++└─ Scan: t
++5, NULL
++6, TRUE
++6, TRUE
++5, NULL
++5, NULL
++
++[plan]> SELECT SUM(CASE WHEN TRUE THEN 1 ELSE 0 END) FROM t
++---
++Aggregate: sum(CASE WHEN TRUE THEN 1 ELSE 0 END)
++└─ Scan: t
++5
++
++[plan]> SELECT id FROM t WHERE CASE WHEN v > 2 * 5 THEN TRUE ELSE 1 = 1 END
++---
++Projection: t.id
++└─ Scan: t (CASE WHEN t.v > 2 * 5 THEN TRUE ELSE 1 = 1 END)
++1
++2
++3
++4
++9
++
++[plan]> SELECT * FROM t WHERE id = 1 + 1 AND CASE WHEN v > 10 THEN TRUE ELSE FALSE END
++---
++Filter: CASE WHEN t.v > 10 THEN TRUE ELSE FALSE END
++└─ KeyLookup: t (2)
++2, 'a', 20
++
++[plan]> SELECT a.id, b.id FROM t a JOIN t b ON a.id = b.id WHERE CASE WHEN b.v > 10 THEN TRUE ELSE FALSE END AND CASE a.g WHEN 'a' THEN TRUE END
++---
++Projection: a.id, b.id
++└─ HashJoin: inner on a.id = b.id
++   ├─ Scan: t as a (CASE a.g WHEN 'a' THEN TRUE END)
++   └─ Scan: t as b (CASE WHEN b.v > 10 THEN TRUE ELSE FALSE END)
++2, 2
++
++[plan]> SELECT a.id, b.id FROM t a JOIN t b ON CASE WHEN NOT (a.v > 10 AND b.v > 10) THEN a.id = b.id END
++---
++Projection: a.id, b.id
++└─ NestedLoopJoin: inner on CASE WHEN NOT (a.v > 10 AND b.v > 10) THEN a.id = b.id END
++   ├─ Scan: t as a
++   └─ Scan: t as b
++1, 1
++4, 4
++
++[plan]> SELECT id FROM t ORDER BY CASE g WHEN 'b' THEN 0 ELSE 1 END DESC, id
++---
++Remap: t.id (dropped: t.g)
++└─ Order: CASE t.g WHEN 'b' THEN 0 ELSE 1 END desc, t.id asc
++   └─ Projection: t.id, t.g
++      └─ Scan: t
++1
++2
++9
++3
++4
++
++[plan]> SELECT g, SUM(CASE WHEN v > 10 THEN 1 ELSE 0 END), CASE WHEN COUNT(*) > 1 THEN 'many' ELSE 'one' END FROM t GROUP BY g
++---
++Projection: t.g, #1, CASE WHEN #2 > 1 THEN 'many' ELSE 'one' END
++└─ Aggregate: t.g, sum(CASE WHEN t.v > 10 THEN 1 ELSE 0 END), count(TRUE)
++   └─ Scan: t
++'a', 1, 'many'
++'b', 1, 'many'
++'z', 0, 'one'
++
++[plan]> SELECT CASE WHEN v >= 20 THEN (v + 1) * 2 WHEN g != 'a' THEN -(v + id) END FROM t
++---
++Projection: CASE WHEN t.v > 20 OR t.v = 20 THEN (t.v + 1) * 2 WHEN NOT t.g = 'a' THEN -(t.v + t.id) END
++└─ Scan: t
++NULL
++42
++62
++-4
++NULL
++
++[plan]> SELECT CASE WHEN v > 10 THEN 1 ELSE 2 END + 1, 2 * CASE g WHEN 'a' THEN 1 END, -CASE WHEN v > 10 THEN 1 END, NOT CASE WHEN v > 10 THEN TRUE END FROM t
++---
++Projection: CASE WHEN t.v > 10 THEN 1 ELSE 2 END + 1, 2 * CASE t.g WHEN 'a' THEN 1 END, -CASE WHEN t.v > 10 THEN 1 END, NOT CASE WHEN t.v > 10 THEN TRUE END
++└─ Scan: t
++3, 2, NULL, NULL
++2, 2, -1, FALSE
++2, NULL, -1, FALSE
++3, NULL, NULL, NULL
++3, NULL, NULL, NULL
++
++[plan]> SELECT CASE WHEN v > 10 THEN 1 END IS NULL, CASE WHEN id > 3 THEN 3 END!, sqrt(CASE WHEN id > 1 THEN id * id END) FROM t
++---
++Projection: CASE WHEN t.v > 10 THEN 1 END IS NULL, CASE WHEN t.id > 3 THEN 3 END!, sqrt(CASE WHEN t.id > 1 THEN t.id * t.id END)
++└─ Scan: t
++TRUE, NULL, NULL
++FALSE, NULL, 2.0
++FALSE, NULL, 3.0
++TRUE, 6, 4.0
++TRUE, 6, 9.0
++
++[plan]> UPDATE t SET v = CASE WHEN v IS NULL THEN 0 ELSE v + 1 END WHERE CASE id WHEN 4 THEN TRUE ELSE FALSE END
++---
++Update: t (v=CASE WHEN t.v IS NULL THEN 0 ELSE t.v + 1 END)
++└─ Scan: t (CASE t.id WHEN 4 THEN TRUE ELSE FALSE END)

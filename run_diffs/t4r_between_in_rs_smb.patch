@@ -1,0 +1,213 @@
+diff --git a/src/sql/parser/lexer.rs b/src/sql/parser/lexer.rs
+index 8add63c..06918f1 100644
+--- a/src/sql/parser/lexer.rs
++++ b/src/sql/parser/lexer.rs
+@@ -94,6 +94,7 @@ pub enum Keyword {
+     As,
+     Asc,
+     Begin,
++    Between,
+     Bool,
+     Boolean,
+     By,
+@@ -122,6 +123,7 @@ pub enum Keyword {
+     Having,
+     If,
+     Import,
++    In,
+     Index,
+     Infinity,
+     Inner,
+@@ -192,6 +194,7 @@ impl TryFrom<&str> for Keyword {
+             "asc" => Self::Asc,
+             "and" => Self::And,
+             "begin" => Self::Begin,
++            "between" => Self::Between,
+             "bool" => Self::Bool,
+             "boolean" => Self::Boolean,
+             "by" => Self::By,
+@@ -222,6 +225,7 @@ impl TryFrom<&str> for Keyword {
+             "import" => Self::Import,
+             "index" => Self::Index,
+             "infinity" => Self::Infinity,
++            "in" => Self::In,
+             "inner" => Self::Inner,
+             "insert" => Self::Insert,
+             "int" => Self::Int,
+@@ -288,6 +292,7 @@ impl Display for Keyword {
+             Self::Asc => "ASC",
+             Self::And => "AND",
+             Self::Begin => "BEGIN",
++            Self::Between => "BETWEEN",
+             Self::Bool => "BOOL",
+             Self::Boolean => "BOOLEAN",
+             Self::By => "BY",
+@@ -318,6 +323,7 @@ impl Display for Keyword {
+             Self::Import => "IMPORT",
+             Self::Index => "INDEX",
+             Self::Infinity => "INFINITY",
++            Self::In => "IN",
+             Self::Inner => "INNER",
+             Self::Insert => "INSERT",
+             Self::Int => "INT",
+@@ -378,6 +384,7 @@ impl Display for Keyword {
+ /// lexical tokens (e.g. keyword, number, string, etc), which are passed on to
+ /// the SQL parser. In doing so, it strips away basic syntactic noise such as
+ /// whitespace, case, and quotes, and performs initial symbol validation.
++#[derive(Clone)]
+ pub struct Lexer<'a> {
+     chars: Peekable<Chars<'a>>,
+ }
+diff --git a/src/sql/parser/parser.rs b/src/sql/parser/parser.rs
+index 821e091..3b25b11 100644
+--- a/src/sql/parser/parser.rs
++++ b/src/sql/parser/parser.rs
+@@ -16,6 +16,9 @@ use crate::sql::types::DataType;
+ /// the planner.
+ pub struct Parser<'a> {
+     pub lexer: Peekable<Lexer<'a>>,
++    /// True while parsing a column DEFAULT expression outside of any grouping,
++    /// where a bare NOT ends the expression (it is a column constraint).
++    default_ctx: bool,
+ }
+ 
+ impl Parser<'_> {
+@@ -45,7 +48,7 @@ impl Parser<'_> {
+ 
+     /// Creates a new parser for the given raw SQL string.
+     fn new(input: &str) -> Parser<'_> {
+-        Parser { lexer: Lexer::new(input).peekable() }
++        Parser { lexer: Lexer::new(input).peekable(), default_ctx: false }
+     }
+ 
+     /// Fetches the next lexer token, or errors if none is found.
+@@ -256,7 +259,12 @@ impl Parser<'_> {
+                     }
+                     column.nullable = Some(false)
+                 }
+-                Keyword::Default => column.default = Some(self.parse_expression()?),
++                Keyword::Default => {
++                    self.default_ctx = true;
++                    let expr = self.parse_expression();
++                    self.default_ctx = false;
++                    column.default = Some(expr?)
++                }
+                 Keyword::Unique => column.unique = true,
+                 Keyword::Index => column.index = true,
+                 Keyword::References => column.references = Some(self.next_ident()?),
+@@ -824,7 +832,12 @@ impl Parser<'_> {
+         // The right-hand side expression parsing will recursively apply any
+         // infix operators at or above this operator's precedence to the
+         // right-hand side.
+-        while let Some(infix) = self.parse_infix_operator_at(min_precedence) {
++        loop {
++            if let Some(expr) = self.parse_between_in_at(min_precedence, &lhs)? {
++                lhs = expr;
++                continue;
++            }
++            let Some(infix) = self.parse_infix_operator_at(min_precedence) else { break };
+             let next_precedence = infix.precedence() + infix.associativity();
+             let rhs = self.parse_expression_at(next_precedence)?;
+             lhs = infix.into_expression(lhs, rhs);
+@@ -839,6 +852,74 @@ impl Parser<'_> {
+         Ok(lhs)
+     }
+ 
++    /// Parses `[NOT] BETWEEN a AND b` or `[NOT] IN (...)` after the given
++    /// left-hand side, if present, expanding it into existing operators.
++    fn parse_between_in_at(
++        &mut self,
++        min_precedence: Precedence,
++        lhs: &ast::Expression,
++    ) -> Result<Option<ast::Expression>> {
++        const PRECEDENCE: Precedence = 4;
++        if PRECEDENCE < min_precedence {
++            return Ok(None);
++        }
++        let is_bi = |t: Option<&Token>| {
++            matches!(t, Some(Token::Keyword(Keyword::Between | Keyword::In)))
++        };
++        let not = match self.peek()? {
++            Some(Token::Keyword(Keyword::Between | Keyword::In)) => false,
++            Some(Token::Keyword(Keyword::Not)) => {
++                let mut ahead = self.lexer.clone();
++                ahead.next();
++                let after = ahead.next().and_then(|r| r.ok());
++                if !is_bi(after.as_ref()) {
++                    if self.default_ctx {
++                        return Ok(None);
++                    }
++                    self.next()?;
++                    let token = self.next()?;
++                    return errinput!("unexpected token {token}");
++                }
++                self.next()?;
++                true
++            }
++            _ => return Ok(None),
++        };
++        use ast::Operator as Op;
++        let bx = |e: ast::Expression| Box::new(e);
++        let saved = std::mem::replace(&mut self.default_ctx, false);
++        let expr = match self.next()? {
++            Token::Keyword(Keyword::Between) => {
++                let low = self.parse_expression_at(PRECEDENCE + 1)?;
++                self.expect(Keyword::And.into())?;
++                let high = self.parse_expression_at(PRECEDENCE + 1)?;
++                let ge: ast::Expression = Op::GreaterThanOrEqual(bx(lhs.clone()), bx(low)).into();
++                let le: ast::Expression = Op::LessThanOrEqual(bx(lhs.clone()), bx(high)).into();
++                Op::And(bx(ge), bx(le)).into()
++            }
++            _ => {
++                self.expect(Token::OpenParen)?;
++                let mut result: Option<ast::Expression> = None;
++                loop {
++                    let e = self.parse_expression()?;
++                    let eq: ast::Expression = Op::Equal(bx(lhs.clone()), bx(e)).into();
++                    result = Some(match result {
++                        None => eq,
++                        Some(r) => Op::Or(bx(r), bx(eq)).into(),
++                    });
++                    match self.next()? {
++                        Token::Comma => continue,
++                        Token::CloseParen => break,
++                        token => return errinput!("expected token ), found {token}"),
++                    }
++                }
++                result.unwrap()
++            }
++        };
++        self.default_ctx = saved;
++        Ok(Some(if not { Op::Not(bx(expr)).into() } else { expr }))
++    }
++
+     /// Parses an expression atom. This is either:
+     ///
+     /// * A literal value.
+@@ -867,6 +948,7 @@ impl Parser<'_> {
+ 
+             // Function call.
+             Token::Ident(name) if self.next_is(Token::OpenParen) => {
++                let saved = std::mem::replace(&mut self.default_ctx, false);
+                 let mut args = Vec::new();
+                 while !self.next_is(Token::CloseParen) {
+                     if !args.is_empty() {
+@@ -874,6 +956,7 @@ impl Parser<'_> {
+                     }
+                     args.push(self.parse_expression()?);
+                 }
++                self.default_ctx = saved;
+                 ast::Expression::Function(name, args)
+             }
+ 
+@@ -885,8 +968,10 @@ impl Parser<'_> {
+ 
+             // Parenthesized expression.
+             Token::OpenParen => {
++                let saved = std::mem::replace(&mut self.default_ctx, false);
+                 let expr = self.parse_expression()?;
+                 self.expect(Token::CloseParen)?;
++                self.default_ctx = saved;
+                 expr
+             }
+ 

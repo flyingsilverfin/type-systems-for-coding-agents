@@ -1,0 +1,365 @@
+diff --git a/src/sql/engine/local.rs b/src/sql/engine/local.rs
+index 18bcf6e..2326167 100644
+--- a/src/sql/engine/local.rs
++++ b/src/sql/engine/local.rs
+@@ -167,8 +167,9 @@ impl<E: storage::Engine> Transaction<E> {
+                 let references = t
+                     .columns
+                     .iter()
+-                    .position(|c| c.references.as_deref() == Some(table))
+-                    .into_iter()
++                    .enumerate()
++                    .filter(|(_, c)| c.references.as_deref() == Some(table))
++                    .map(|(i, _)| i)
+                     .collect_vec();
+                 (t, references)
+             })
+diff --git a/src/sql/execution/executor.rs b/src/sql/execution/executor.rs
+index 573228c..7cc0887 100644
+--- a/src/sql/execution/executor.rs
++++ b/src/sql/execution/executor.rs
+@@ -235,11 +235,6 @@ impl<'a, T: Transaction> Executor<'a, T> {
+     ) -> Result<u64> {
+         let mut rows = Vec::new();
+         while let Some(values) = source.next().transpose()? {
+-            // Fast path: the row already has a value for every column.
+-            if values.len() == table.columns.len() {
+-                rows.push(values);
+-                continue;
+-            }
+             if values.len() > table.columns.len() {
+                 return errinput!("too many values for table {}", table.name);
+             }
+@@ -248,6 +243,12 @@ impl<'a, T: Transaction> Executor<'a, T> {
+             {
+                 return errinput!("column and value counts do not match");
+             }
++            // Fast path: the row already has a value for every column, in
++            // table order (no column list given).
++            if column_map.is_none() && values.len() == table.columns.len() {
++                rows.push(values);
++                continue;
++            }
+ 
+             // Map source columns to table columns, and fill in default values.
+             let mut row = Vec::with_capacity(table.columns.len());
+diff --git a/src/sql/execution/join.rs b/src/sql/execution/join.rs
+index c1623e6..d51ab68 100644
+--- a/src/sql/execution/join.rs
++++ b/src/sql/execution/join.rs
+@@ -158,8 +158,17 @@ impl HashJoiner {
+ 
+         // Find the next left row to join with.
+         while let Some(left) = self.left.next().transpose()? {
++            // Undefined (NULL or NaN) values never match anything, so such a
++            // row is only emitted (with right NULLs) in an outer join.
+             if left[self.left_column].is_undefined() {
+-                continue; // undefined will never match anything
++                if self.outer {
++                    return Ok(Some(
++                        left.into_iter()
++                            .chain(std::iter::repeat_n(Value::Null, self.right_columns))
++                            .collect(),
++                    ));
++                }
++                continue;
+             }
+             if let Some(right) = self.right.get(&left[self.left_column]).cloned() {
+                 // Join with all right matches and stash them in pending.
+diff --git a/src/sql/planner/optimizer.rs b/src/sql/planner/optimizer.rs
+index e63635c..5a128aa 100644
+--- a/src/sql/planner/optimizer.rs
++++ b/src/sql/planner/optimizer.rs
+@@ -75,9 +75,9 @@ impl ConstantFolding {
+                 (Constant(Boolean(true)), _) | (_, Constant(Boolean(true))) => {
+                     Constant(Boolean(true))
+                 }
+-                // If either side of an OR is false, the OR is redundant.
+-                (Constant(Boolean(false) | Null), expr)
+-                | (expr, Constant(Boolean(false) | Null)) => expr,
++                // If either side of an OR is false, the OR is redundant. NULL
++                // is not redundant: NULL OR x may be NULL, so it's kept.
++                (Constant(Boolean(false)), expr) | (expr, Constant(Boolean(false))) => expr,
+                 (lhs, rhs) => Or(lhs.into(), rhs.into()),
+             },
+ 
+@@ -179,8 +179,13 @@ impl FilterPushdown {
+                 (true, true) => predicate.push(expr),
+                 (true, false) => push_left.push(expr),
+                 (false, true) => push_right.push(expr),
++                // Constant expressions can be pushed into both sources for an
++                // inner join. For an outer join, the left source must keep all
++                // its rows, so only the right source can be filtered.
+                 (false, false) => {
+-                    push_left.push(expr.clone());
++                    if !outer {
++                        push_left.push(expr.clone());
++                    }
+                     push_right.push(expr);
+                 }
+             }
+@@ -219,7 +224,9 @@ impl FilterPushdown {
+             if let Some(expr) = left_lookups.get(&l).map(|i| push_left[*i].clone()) {
+                 push_right.push(expr.replace_column(l, r));
+             }
+-            if let Some(expr) = right_lookups.get(&r).map(|i| push_right[*i].clone()) {
++            // For an outer join, the left source must keep all its rows, so a
++            // right-side lookup can't be copied into it.
++            if !outer && let Some(expr) = right_lookups.get(&r).map(|i| push_right[*i].clone()) {
+                 push_left.push(expr.replace_column(r, l));
+             }
+         }
+@@ -405,7 +412,11 @@ impl ShortCircuit {
+             Node::IndexLookup { values, .. } if values.is_empty() => true,
+             Node::KeyLookup { keys, .. } if keys.is_empty() => true,
+             Node::Limit { limit: 0, .. } => true,
+-            Node::NestedLoopJoin { predicate: Some(Constant(Boolean(false) | Null)), .. } => true,
++            // An outer join still emits its left rows when the predicate is
++            // never true, so only inner joins can be short-circuited.
++            Node::NestedLoopJoin { predicate: Some(Constant(Boolean(false) | Null)), outer, .. } => {
++                !outer
++            }
+             Node::Scan { filter: Some(Constant(Boolean(false) | Null)), .. } => true,
+             Node::Values { rows } if rows.is_empty() => true,
+ 
+@@ -415,9 +426,7 @@ impl ShortCircuit {
+             // rows should produce a result.
+             Node::Filter { source, .. }
+             | Node::HashJoin { left: source, .. }
+-            | Node::HashJoin { right: source, .. }
+             | Node::NestedLoopJoin { left: source, .. }
+-            | Node::NestedLoopJoin { right: source, .. }
+             | Node::Offset { source, .. }
+             | Node::Order { source, .. }
+             | Node::Projection { source, .. }
+@@ -426,6 +435,15 @@ impl ShortCircuit {
+                 true
+             }
+ 
++            // An empty right source yields no rows for an inner join, but an
++            // outer join still emits its left rows, with NULLs for the right.
++            Node::HashJoin { right: source, outer: false, .. }
++            | Node::NestedLoopJoin { right: source, outer: false, .. }
++                if matches!(**source, Node::Nothing { .. }) =>
++            {
++                true
++            }
++
+             _ => false,
+         };
+ 
+diff --git a/src/sql/testscripts/task/edge_cases b/src/sql/testscripts/task/edge_cases
+new file mode 100644
+index 0000000..49929e6
+--- /dev/null
++++ b/src/sql/testscripts/task/edge_cases
+@@ -0,0 +1,209 @@
++> CREATE TABLE q (id INT PRIMARY KEY, name STRING)
++---
++ok
++
++> INSERT INTO q (name, id) VALUES ('x', 1)
++---
++ok
++
++> SELECT * FROM q
++---
++1, 'x'
++
++!> INSERT INTO q (name, id) VALUES (2, 'y')
++---
++Error: invalid input: invalid datatype STRING for INTEGER column id
++
++!> INSERT INTO q (id) VALUES (3, 'z')
++---
++Error: invalid input: column and value counts do not match
++
++!> INSERT INTO q (id) VALUES (1, 2, 3)
++---
++Error: invalid input: too many values for table q
++
++> CREATE TABLE person (id INT PRIMARY KEY, name STRING, nick STRING, age INT)
++---
++ok
++
++!> INSERT INTO person (name, id, nick, age) VALUES (7, 'Grace', 'g', 1)
++---
++Error: invalid input: invalid datatype STRING for INTEGER column id
++
++!> INSERT INTO person (name, id, nick, age) VALUES (7, 'Grace', 'g', 1), (1, 'Grace', 'g', 1)
++---
++Error: invalid input: invalid datatype STRING for INTEGER column id
++
++> INSERT INTO person (age, nick, name, id) VALUES (30, 'g', 'Grace', 2)
++---
++ok
++
++> SELECT * FROM person
++---
++2, 'Grace', 'g', 30
++
++!> INSERT INTO q (name, id) VALUES ('a', 1)
++---
++Error: invalid input: primary key 1 already exists
++
++> SELECT * FROM q
++---
++1, 'x'
++
++> CREATE TABLE city (id INT PRIMARY KEY, name STRING, country STRING)
++---
++ok
++
++> CREATE TABLE flight (id INT PRIMARY KEY, origin INT REFERENCES city, dest INT REFERENCES city, direct BOOLEAN)
++---
++ok
++
++> INSERT INTO city (id, country, name) VALUES (1, 'Norway', 'Oslo'), (2, 'Italy', 'Rome')
++---
++ok
++
++> INSERT INTO flight VALUES (10, 1, 2, FALSE), (11, NULL, 1, TRUE)
++---
++ok
++
++> SELECT id, direct OR NULL FROM flight
++---
++10, NULL
++11, TRUE
++
++> SELECT id FROM flight WHERE NOT (direct OR NULL)
++---
++ok
++
++> SELECT id, (direct OR NULL) IS NULL, NOT (direct OR NULL) FROM flight
++---
++10, TRUE, NULL
++11, FALSE, FALSE
++
++!> SELECT id OR NULL FROM city
++---
++Error: invalid input: can't OR 1 and NULL
++
++!> SELECT id FROM flight WHERE NULL OR id
++---
++Error: invalid input: can't OR NULL and 10
++
++> SELECT NULL OR FALSE, NULL OR TRUE, FALSE OR NULL, NULL = 1 OR FALSE, 1 + NULL > 0 OR FALSE
++---
++NULL, TRUE, NULL, NULL, NULL
++
++> SELECT flight.id, city.name FROM flight LEFT JOIN city ON flight.origin = city.id
++---
++10, 'Oslo'
++11, NULL
++
++> SELECT COUNT(*) FROM flight LEFT JOIN city ON flight.origin = city.id
++---
++2
++
++> SELECT flight.id, city.name FROM flight LEFT JOIN city ON city.id = flight.origin AND city.name != 'Rome'
++---
++10, 'Oslo'
++11, NULL
++
++> SELECT flight.id, city.name FROM flight RIGHT JOIN city ON flight.origin = city.id
++---
++10, 'Oslo'
++NULL, 'Rome'
++
++> SELECT flight.id, city.name FROM flight LEFT JOIN city ON flight.origin = city.id AND flight.id > 10
++---
++11, NULL
++
++> SELECT flight.id, c.name FROM flight LEFT JOIN city c ON flight.origin = c.id LEFT JOIN city d ON c.id = d.id
++---
++10, 'Oslo'
++11, NULL
++
++> SELECT flight.id, city.name FROM flight LEFT JOIN city ON NULL = 1
++---
++10, NULL
++11, NULL
++
++> SELECT flight.id, city.name FROM flight LEFT JOIN city ON flight.origin = city.id WHERE city.name IS NULL
++---
++10, NULL
++11, NULL
++
++> CREATE TABLE emp (id INT PRIMARY KEY, boss INT REFERENCES emp, mentor INT REFERENCES emp)
++---
++ok
++
++> INSERT INTO emp VALUES (4, 4, NULL), (5, 5, 4)
++---
++ok
++
++> UPDATE emp SET mentor = 5 WHERE id = 4
++---
++ok
++
++> INSERT INTO emp VALUES (6, NULL, NULL)
++---
++ok
++
++> DELETE FROM emp WHERE id = 4 OR id = 5
++---
++ok
++
++> SELECT * FROM emp
++---
++6, NULL, NULL
++
++> INSERT INTO emp VALUES (7, 6, NULL), (8, 8, 8)
++---
++ok
++
++!> DELETE FROM emp WHERE id = 6
++---
++Error: invalid input: row referenced by emp.id=7
++
++!> UPDATE emp SET id = 9 WHERE id = 6
++---
++Error: invalid input: row referenced by emp.id=7
++
++> UPDATE emp SET mentor = NULL WHERE id = 7
++---
++ok
++
++!> UPDATE emp SET id = 9 WHERE id = 6
++---
++Error: invalid input: row referenced by emp.id=7
++
++> UPDATE emp SET id = 9 WHERE id = 7
++---
++ok
++
++> SELECT * FROM emp
++---
++6, NULL, NULL
++8, 8, 8
++9, 6, NULL
++
++> SELECT flight.id, city.name FROM flight LEFT JOIN city ON flight.origin = city.id AND city.id = 1
++---
++10, 'Oslo'
++11, NULL
++
++> SELECT flight.id, city.name FROM flight LEFT JOIN city ON flight.origin = city.id AND city.id = 1 AND city.name != 'X'
++---
++10, 'Oslo'
++11, NULL
++
++> SELECT flight.id, city.name FROM flight LEFT JOIN city ON flight.origin = city.id AND flight.origin = 1
++---
++10, 'Oslo'
++
++> SELECT city.id, flight.id FROM flight RIGHT JOIN city ON flight.origin = city.id AND flight.dest = 2
++---
++1, 10
++2, NULL
++
++> SELECT city.id, flight.id FROM flight RIGHT JOIN city ON flight.origin = city.id AND flight.origin = 1
++---
++1, 10
++2, NULL

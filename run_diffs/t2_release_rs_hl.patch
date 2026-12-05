@@ -1,0 +1,1233 @@
+diff --git a/src/sql/execution/aggregator.rs b/src/sql/execution/aggregator.rs
+index d3640e6..9a22063 100644
+--- a/src/sql/execution/aggregator.rs
++++ b/src/sql/execution/aggregator.rs
+@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
+ 
+ use itertools::Itertools as _;
+ 
++use crate::errinput;
+ use crate::error::Result;
+ use crate::sql::planner::Aggregate;
+ use crate::sql::types::{Expression, Row, Rows, Value};
+@@ -84,6 +85,8 @@ impl Aggregator {
+ #[derive(Clone)]
+ enum Accumulator {
+     Average { count: i64, sum: Value },
++    BoolAnd(Option<bool>),
++    BoolOr(Option<bool>),
+     Count(i64),
+     Max(Option<Value>),
+     Min(Option<Value>),
+@@ -95,6 +98,8 @@ impl Accumulator {
+     fn new(aggregate: &Aggregate) -> Self {
+         match aggregate {
+             Aggregate::Average(_) => Self::Average { count: 0, sum: Value::Integer(0) },
++            Aggregate::BoolAnd(_) => Self::BoolAnd(None),
++            Aggregate::BoolOr(_) => Self::BoolOr(None),
+             Aggregate::Count(_) => Self::Count(0),
+             Aggregate::Max(_) => Self::Max(None),
+             Aggregate::Min(_) => Self::Min(None),
+@@ -110,6 +115,14 @@ impl Accumulator {
+         }
+         match self {
+             Self::Average { sum, count } => (*sum, *count) = (sum.checked_add(&value)?, *count + 1),
++            Self::BoolAnd(and) => match value {
++                Value::Boolean(b) => *and = Some(and.unwrap_or(true) && b),
++                value => return errinput!("can't BOOL_AND {value}"),
++            },
++            Self::BoolOr(or) => match value {
++                Value::Boolean(b) => *or = Some(or.unwrap_or(false) || b),
++                value => return errinput!("can't BOOL_OR {value}"),
++            },
+             Self::Count(count) => *count += 1,
+             Self::Max(max @ None) => *max = Some(value),
+             Self::Max(Some(max)) if value > *max => *max = value,
+@@ -128,6 +141,7 @@ impl Accumulator {
+         Ok(match self {
+             Self::Average { count: 0, sum: _ } => Value::Null,
+             Self::Average { count, sum } => sum.checked_div(&Value::Integer(count))?,
++            Self::BoolAnd(b) | Self::BoolOr(b) => b.map(Value::Boolean).unwrap_or(Value::Null),
+             Self::Count(count) => count.into(),
+             Self::Max(Some(value)) | Self::Min(Some(value)) | Self::Sum(Some(value)) => value,
+             Self::Max(None) | Self::Min(None) | Self::Sum(None) => Value::Null,
+diff --git a/src/sql/execution/executor.rs b/src/sql/execution/executor.rs
+index 911f9b1..c6c6e10 100644
+--- a/src/sql/execution/executor.rs
++++ b/src/sql/execution/executor.rs
+@@ -57,10 +57,13 @@ impl<'a, T: Transaction> Executor<'a, T> {
+     /// Executes a plan, returning an execution result.
+     pub fn execute(&mut self, plan: Plan) -> Result<ExecutionResult> {
+         Ok(match plan {
+-            // CREATE TABLE
+-            Plan::CreateTable { schema } => {
++            // CREATE TABLE. With IF NOT EXISTS, an existing table is left
++            // unchanged, and its definition is not validated.
++            Plan::CreateTable { schema, if_not_exists } => {
+                 let name = schema.name.clone();
+-                self.txn.create_table(schema)?;
++                if !(if_not_exists && self.txn.get_table(&name)?.is_some()) {
++                    self.txn.create_table(schema)?;
++                }
+                 ExecutionResult::CreateTable { name }
+             }
+ 
+@@ -77,10 +80,18 @@ impl<'a, T: Transaction> Executor<'a, T> {
+                 ExecutionResult::Delete { count }
+             }
+ 
+-            // INSERT
++            // INSERT. The rows of an INSERT ... SELECT are all computed before
++            // any row is inserted, so that errors in the SELECT take precedence
++            // over the checks of the inserted rows.
+             Plan::Insert { table, column_map, source } => {
++                let collect = !matches!(source, Node::Values { .. });
+                 let source = self.execute_node(source)?;
+-                let count = self.insert(table, column_map, source)?;
++                let count = if collect {
++                    let rows: Vec<Row> = source.try_collect()?;
++                    self.insert(table, column_map, rows.into_iter().map(Ok))?
++                } else {
++                    self.insert(table, column_map, source)?
++                };
+                 ExecutionResult::Insert { count }
+             }
+ 
+@@ -231,7 +242,7 @@ impl<'a, T: Transaction> Executor<'a, T> {
+         &self,
+         table: Table,
+         column_map: Option<HashMap<usize, usize>>,
+-        mut source: Rows,
++        mut source: impl Iterator<Item = Result<Row>>,
+     ) -> Result<u64> {
+         let mut rows = Vec::new();
+         while let Some(values) = source.next().transpose()? {
+diff --git a/src/sql/parser/ast.rs b/src/sql/parser/ast.rs
+index f1241f0..1ea2b02 100644
+--- a/src/sql/parser/ast.rs
++++ b/src/sql/parser/ast.rs
+@@ -29,6 +29,8 @@ pub enum Statement {
+         name: String,
+         /// Column specifications.
+         columns: Vec<Column>,
++        /// IF NOT EXISTS: if true, don't error if the table already exists.
++        if_not_exists: bool,
+     },
+     /// DROP TABLE: drops a table.
+     DropTable {
+@@ -50,8 +52,8 @@ pub enum Statement {
+         table: String,
+         /// Columns to insert values into. If None, all columns are used.
+         columns: Option<Vec<String>>,
+-        /// Row values to insert.
+-        values: Vec<Vec<Expression>>,
++        /// The rows to insert: either VALUES or a SELECT statement.
++        source: InsertSource,
+     },
+     /// UPDATE: updates rows in a table.
+     Update {
+@@ -80,6 +82,15 @@ pub enum Statement {
+     },
+ }
+ 
++/// The source of INSERT rows.
++#[derive(Debug)]
++pub enum InsertSource {
++    /// VALUES: a list of rows of expressions.
++    Values(Vec<Vec<Expression>>),
++    /// SELECT: the rows returned by a SELECT statement.
++    Select(Box<Statement>),
++}
++
+ /// A FROM item.
+ #[derive(Debug)]
+ pub enum From {
+diff --git a/src/sql/parser/lexer.rs b/src/sql/parser/lexer.rs
+index e492727..a11c8ab 100644
+--- a/src/sql/parser/lexer.rs
++++ b/src/sql/parser/lexer.rs
+@@ -312,6 +312,7 @@ impl Display for Keyword {
+ /// lexical tokens (e.g. keyword, number, string, etc), which are passed on to
+ /// the SQL parser. In doing so, it strips away basic syntactic noise such as
+ /// whitespace, case, and quotes, and performs initial symbol validation.
++#[derive(Clone)]
+ pub struct Lexer<'a> {
+     chars: Peekable<Chars<'a>>,
+ }
+diff --git a/src/sql/parser/parser.rs b/src/sql/parser/parser.rs
+index 4ed025b..0b07268 100644
+--- a/src/sql/parser/parser.rs
++++ b/src/sql/parser/parser.rs
+@@ -181,6 +181,12 @@ impl Parser<'_> {
+     fn parse_create_table(&mut self) -> Result<ast::Statement> {
+         self.expect(Keyword::Create.into())?;
+         self.expect(Keyword::Table.into())?;
++        let mut if_not_exists = false;
++        if self.next_is(Keyword::If.into()) {
++            self.expect(Keyword::Not.into())?;
++            self.expect(Keyword::Exists.into())?;
++            if_not_exists = true;
++        }
+         let name = self.next_ident()?;
+         self.expect(Token::OpenParen)?;
+         let mut columns = Vec::new();
+@@ -191,7 +197,7 @@ impl Parser<'_> {
+             }
+         }
+         self.expect(Token::CloseParen)?;
+-        Ok(ast::Statement::CreateTable { name, columns })
++        Ok(ast::Statement::CreateTable { name, columns, if_not_exists })
+     }
+ 
+     /// Parses a CREATE TABLE column definition.
+@@ -282,6 +288,13 @@ impl Parser<'_> {
+             self.expect(Token::CloseParen)?;
+         }
+ 
++        // INSERT ... SELECT takes the SELECT statement unparenthesized.
++        if matches!(self.peek()?, Some(Token::Keyword(Keyword::Select))) {
++            let select = self.parse_select()?;
++            let source = ast::InsertSource::Select(Box::new(select));
++            return Ok(ast::Statement::Insert { table, columns, source });
++        }
++
+         self.expect(Keyword::Values.into())?;
+ 
+         let mut values = Vec::new();
+@@ -301,7 +314,8 @@ impl Parser<'_> {
+             }
+         }
+ 
+-        Ok(ast::Statement::Insert { table, columns, values })
++        let source = ast::InsertSource::Values(values);
++        Ok(ast::Statement::Insert { table, columns, source })
+     }
+ 
+     /// Parses an UPDATE statement.
+@@ -533,7 +547,7 @@ impl Parser<'_> {
+     /// * 1: OR
+     /// * 2: AND
+     /// * 3: NOT
+-    /// * 4: =, !=, LIKE, IS
++    /// * 4: =, !=, LIKE, NOT LIKE, IS
+     /// * 5: <, <=, >, >=
+     /// * 6: +, -
+     /// * 7: *, /, %
+@@ -709,9 +723,29 @@ impl Parser<'_> {
+         })
+     }
+ 
++    /// Returns true if the next two tokens are NOT LIKE. Only the NOT is
++    /// consumed as part of NOT LIKE when LIKE follows, otherwise NOT is left
++    /// alone (e.g. as the NOT of a column constraint).
++    fn next_is_not_like(&mut self) -> bool {
++        if !matches!(self.peek(), Ok(Some(Token::Keyword(Keyword::Not)))) {
++            return false;
++        }
++        let mut ahead = self.lexer.clone();
++        ahead.next();
++        matches!(ahead.next(), Some(Ok(Token::Keyword(Keyword::Like))))
++    }
++
+     /// Parses an infix operator, if there is one and its precedence is at least
+     /// min_precedence.
+     fn parse_infix_operator_at(&mut self, min_precedence: Precedence) -> Option<InfixOperator> {
++        if self.next_is_not_like() {
++            if InfixOperator::NotLike.precedence() < min_precedence {
++                return None;
++            }
++            self.next().ok()?; // NOT
++            self.next().ok()?; // LIKE
++            return Some(InfixOperator::NotLike);
++        }
+         self.next_if_map(|token| {
+             let operator = match token {
+                 Token::Asterisk => InfixOperator::Multiply,
+@@ -841,6 +875,7 @@ enum InfixOperator {
+     LessThanOrEqual,    // a <= b
+     Like,               // a LIKE b
+     Multiply,           // a * b
++    NotLike,            // a NOT LIKE b
+     NotEqual,           // a != b
+     Or,                 // a OR b
+     Remainder,          // a % b
+@@ -857,7 +892,7 @@ impl InfixOperator {
+             Self::Or => 1,
+             Self::And => 2,
+             // Self::Not => 3
+-            Self::Equal | Self::NotEqual | Self::Like => 4, // also Self::Is
++            Self::Equal | Self::NotEqual | Self::Like | Self::NotLike => 4, // also Self::Is
+             Self::GreaterThan
+             | Self::GreaterThanOrEqual
+             | Self::LessThan
+@@ -891,6 +926,7 @@ impl InfixOperator {
+             Self::LessThanOrEqual => ast::Operator::LessThanOrEqual(lhs, rhs).into(),
+             Self::Like => ast::Operator::Like(lhs, rhs).into(),
+             Self::Multiply => ast::Operator::Multiply(lhs, rhs).into(),
++            Self::NotLike => ast::Operator::Not(ast::Operator::Like(lhs, rhs).into()).into(),
+             Self::NotEqual => ast::Operator::NotEqual(lhs, rhs).into(),
+             Self::Or => ast::Operator::Or(lhs, rhs).into(),
+             Self::Remainder => ast::Operator::Remainder(lhs, rhs).into(),
+diff --git a/src/sql/planner/optimizer.rs b/src/sql/planner/optimizer.rs
+index 23d2288..0203a0f 100644
+--- a/src/sql/planner/optimizer.rs
++++ b/src/sql/planner/optimizer.rs
+@@ -283,8 +283,11 @@ impl IndexLookup {
+             return Node::Scan { table, alias, filter: Some(filter) };
+         };
+ 
+-        // Extract the lookup values and expression from the cnf vector.
+-        let values = cnf.remove(i).into_column_values(column);
++        // Extract the lookup values and expression from the cnf vector. Each
++        // value is only looked up once, in the order of its first occurrence.
++        let mut values = cnf.remove(i).into_column_values(column);
++        let mut seen = std::collections::HashSet::new();
++        values.retain(|value| seen.insert(value.clone()));
+ 
+         // Build the primary key or secondary index lookup node.
+         if column == table.primary_key {
+diff --git a/src/sql/planner/plan.rs b/src/sql/planner/plan.rs
+index cc73f1f..8bf9b7c 100644
+--- a/src/sql/planner/plan.rs
++++ b/src/sql/planner/plan.rs
+@@ -43,8 +43,9 @@ use crate::sql::types::{Expression, Label, Table, Value};
+ #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+ pub enum Plan {
+     /// A CREATE TABLE plan. Creates a new table with the given schema. Errors
+-    /// if the table already exists or the schema is invalid.
+-    CreateTable { schema: Table },
++    /// if the table already exists or the schema is invalid. If if_not_exists
++    /// is true, an existing table is left unchanged and no error is returned.
++    CreateTable { schema: Table, if_not_exists: bool },
+ 
+     /// A DROP TABLE plan. Drops the given table. Errors if the table does not
+     /// exist, unless if_exists is true.
+@@ -379,12 +380,16 @@ pub enum Aggregate {
+     Max(Expression),
+     Min(Expression),
+     Sum(Expression),
++    BoolAnd(Expression),
++    BoolOr(Expression),
+ }
+ 
+ impl Aggregate {
+     fn format(&self, node: &Node) -> String {
+         match self {
+             Self::Average(expr) => format!("avg({})", expr.display(node)),
++            Self::BoolAnd(expr) => format!("bool_and({})", expr.display(node)),
++            Self::BoolOr(expr) => format!("bool_or({})", expr.display(node)),
+             Self::Count(expr) => format!("count({})", expr.display(node)),
+             Self::Max(expr) => format!("max({})", expr.display(node)),
+             Self::Min(expr) => format!("min({})", expr.display(node)),
+@@ -396,6 +401,8 @@ impl Aggregate {
+     pub fn expr(&self) -> &Expression {
+         match self {
+             Self::Average(expr)
++            | Self::BoolAnd(expr)
++            | Self::BoolOr(expr)
+             | Self::Count(expr)
+             | Self::Max(expr)
+             | Self::Min(expr)
+@@ -433,7 +440,7 @@ impl From<ast::Direction> for Direction {
+ impl Display for Plan {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+         match self {
+-            Self::CreateTable { schema } => write!(f, "CreateTable: {}", schema.name),
++            Self::CreateTable { schema, .. } => write!(f, "CreateTable: {}", schema.name),
+             Self::DropTable { name: table, .. } => write!(f, "DropTable: {table}"),
+             Self::Delete { table, source, .. } => {
+                 write!(f, "Delete: {table}")?;
+diff --git a/src/sql/planner/planner.rs b/src/sql/planner/planner.rs
+index 7a1c6a8..114641e 100644
+--- a/src/sql/planner/planner.rs
++++ b/src/sql/planner/planner.rs
+@@ -29,14 +29,19 @@ impl<'a, C: Catalog> Planner<'a, C> {
+     pub fn build(&mut self, statement: ast::Statement) -> Result<Plan> {
+         use ast::Statement::*;
+         match statement {
+-            CreateTable { name, columns } => self.build_create_table(name, columns),
++            CreateTable { name, columns, if_not_exists } => {
++                self.build_create_table(name, columns, if_not_exists)
++            }
+             DropTable { name, if_exists } => self.build_drop_table(name, if_exists),
+ 
+             Delete { table, r#where } => self.build_delete(table, r#where),
+-            Insert { table, columns, values } => self.build_insert(table, columns, values),
++            Insert { table, columns, source } => self.build_insert(table, columns, source),
+             Update { table, set, r#where } => self.build_update(table, set, r#where),
+             Select { select, from, r#where, group_by, having, order_by, offset, limit } => {
+-                self.build_select(select, from, r#where, group_by, having, order_by, offset, limit)
++                let node = self.build_select(
++                    select, from, r#where, group_by, having, order_by, offset, limit,
++                )?;
++                Ok(Plan::Select(node))
+             }
+ 
+             // Transaction and explain statements are handled by Session.
+@@ -47,7 +52,12 @@ impl<'a, C: Catalog> Planner<'a, C> {
+     }
+ 
+     /// Builds a CREATE TABLE plan.
+-    fn build_create_table(&self, name: String, columns: Vec<ast::Column>) -> Result<Plan> {
++    fn build_create_table(
++        &self,
++        name: String,
++        columns: Vec<ast::Column>,
++        if_not_exists: bool,
++    ) -> Result<Plan> {
+         // Most schema validation happens during execution via Table.validate().
+         let Some(primary_key) = columns.iter().position(|c| c.primary_key) else {
+             return errinput!("no primary key for table {name}");
+@@ -74,7 +84,8 @@ impl<'a, C: Catalog> Planner<'a, C> {
+                 })
+             })
+             .collect::<Result<_>>()?;
+-        Ok(Plan::CreateTable { schema: Table { name, primary_key, columns } })
++        let schema = Table { name, primary_key, columns };
++        Ok(Plan::CreateTable { schema, if_not_exists })
+     }
+ 
+     /// Builds a DROP TABLE plan.
+@@ -99,7 +110,7 @@ impl<'a, C: Catalog> Planner<'a, C> {
+         &self,
+         table: String,
+         columns: Option<Vec<String>>,
+-        values: Vec<Vec<ast::Expression>>,
++        source: ast::InsertSource,
+     ) -> Result<Plan> {
+         let table = self.catalog.must_get_table(&table)?;
+         let mut column_map = None;
+@@ -114,14 +125,37 @@ impl<'a, C: Catalog> Planner<'a, C> {
+                 }
+             }
+         }
+-        let scope = Scope::new();
+-        let rows = values
+-            .into_iter()
+-            .map(|exprs| {
+-                exprs.into_iter().map(|expr| Self::build_expression(expr, &scope)).collect()
+-            })
+-            .try_collect()?;
+-        Ok(Plan::Insert { table, column_map, source: Node::Values { rows } })
++        // Errors about the table and column list take precedence over the
++        // errors of the source, so the source is built after them.
++        let source = match source {
++            ast::InsertSource::Values(values) => {
++                let scope = Scope::new();
++                let rows = values
++                    .into_iter()
++                    .map(|exprs| {
++                        exprs.into_iter().map(|expr| Self::build_expression(expr, &scope)).collect()
++                    })
++                    .try_collect()?;
++                Node::Values { rows }
++            }
++            ast::InsertSource::Select(select) => {
++                let ast::Statement::Select {
++                    select,
++                    from,
++                    r#where,
++                    group_by,
++                    having,
++                    order_by,
++                    offset,
++                    limit,
++                } = *select
++                else {
++                    panic!("INSERT source must be a SELECT") // enforced by parser
++                };
++                self.build_select(select, from, r#where, group_by, having, order_by, offset, limit)?
++            }
++        };
++        Ok(Plan::Insert { table, column_map, source })
+     }
+ 
+     /// Builds an UPDATE plan.
+@@ -154,7 +188,7 @@ impl<'a, C: Catalog> Planner<'a, C> {
+         })
+     }
+ 
+-    /// Builds a SELECT plan.
++    /// Builds a SELECT plan node, which emits the query's result rows.
+     #[allow(clippy::too_many_arguments)]
+     fn build_select(
+         &self,
+@@ -166,7 +200,7 @@ impl<'a, C: Catalog> Planner<'a, C> {
+         order_by: Vec<(ast::Expression, ast::Direction)>,
+         offset: Option<ast::Expression>,
+         limit: Option<ast::Expression>,
+-    ) -> Result<Plan> {
++    ) -> Result<Node> {
+         let mut scope = Scope::new();
+ 
+         // Build FROM clause.
+@@ -274,7 +308,7 @@ impl<'a, C: Catalog> Planner<'a, C> {
+             node = Node::Remap { source: Box::new(node), targets }
+         }
+ 
+-        Ok(Plan::Select(node))
++        Ok(node)
+     }
+ 
+     /// Builds a FROM clause consisting of one or more items. Each item is
+@@ -405,6 +439,8 @@ impl<'a, C: Catalog> Planner<'a, C> {
+         };
+         Ok(match name.as_str() {
+             "avg" => Aggregate::Average(expr),
++            "bool_and" => Aggregate::BoolAnd(expr),
++            "bool_or" => Aggregate::BoolOr(expr),
+             "count" => Aggregate::Count(expr),
+             "min" => Aggregate::Min(expr),
+             "max" => Aggregate::Max(expr),
+@@ -416,7 +452,8 @@ impl<'a, C: Catalog> Planner<'a, C> {
+     /// Checks whether a given AST expression is an aggregate function.
+     fn is_aggregate_function(expr: &ast::Expression) -> bool {
+         if let ast::Expression::Function(name, _) = expr {
+-            return ["avg", "count", "max", "min", "sum"].contains(&name.as_str());
++            return ["avg", "bool_and", "bool_or", "count", "max", "min", "sum"]
++                .contains(&name.as_str());
+         }
+         false
+     }
+@@ -523,7 +560,11 @@ impl<'a, C: Catalog> Planner<'a, C> {
+             }
+             ast::Expression::Function(name, mut args) => match (name.as_str(), args.len()) {
+                 // NB: aggregate functions are processed above.
++                ("abs", 1) => Abs(build(Box::new(args.remove(0)))?),
++                ("length", 1) => Length(build(Box::new(args.remove(0)))?),
++                ("lower", 1) => Lower(build(Box::new(args.remove(0)))?),
+                 ("sqrt", 1) => SquareRoot(build(Box::new(args.remove(0)))?),
++                ("upper", 1) => Upper(build(Box::new(args.remove(0)))?),
+                 (name, n) => return errinput!("unknown function {name} with {n} arguments"),
+             },
+             ast::Expression::Operator(op) => match op {
+diff --git a/src/sql/testscripts/task/verify_aggregates b/src/sql/testscripts/task/verify_aggregates
+new file mode 100644
+index 0000000..fa26574
+--- /dev/null
++++ b/src/sql/testscripts/task/verify_aggregates
+@@ -0,0 +1,42 @@
++> CREATE TABLE b (id INT PRIMARY KEY, grp STRING, f BOOLEAN, n INT)
++> INSERT INTO b VALUES (1, 'x', TRUE, 5), (2, 'x', NULL, 8), (3, 'y', FALSE, 2), (4, 'y', TRUE, NULL)
++---
++ok
++
++> SELECT BOOL_AND(f), BOOL_OR(f), COUNT(*) FROM b
++> SELECT grp, BOOL_AND(f), BOOL_OR(n > 3) FROM b GROUP BY grp ORDER BY grp
++[plan]> SELECT grp, BOOL_AND(f), BOOL_OR(n > 3) FROM b GROUP BY grp
++> SELECT BOOL_AND(f), BOOL_OR(f), COUNT(*) FROM b WHERE FALSE
++> SELECT BOOL_AND(f) FROM b WHERE id = 2
++> SELECT BOOL_AND(n + NULL), BOOL_OR(NULL) FROM b
++> SELECT NOT BOOL_OR(f), BOOL_AND(f) OR BOOL_OR(n = 8) FROM b
++> SELECT grp, COUNT(*) FROM b GROUP BY grp HAVING BOOL_OR(f) ORDER BY grp
++> SELECT grp FROM b GROUP BY grp ORDER BY BOOL_AND(f)
++!> SELECT BOOL_AND(n) FROM b
++!> SELECT BOOL_OR(1.5) FROM b
++!> SELECT BOOL_AND() FROM b
++!> SELECT BOOL_AND(f, f) FROM b
++!> SELECT BOOL_OR(BOOL_AND(f)) FROM b
++!> SELECT BOOL_AND(*) FROM b
++---
++FALSE, TRUE, 4
++'x', TRUE, TRUE
++'y', FALSE, FALSE
++Aggregate: b.grp, bool_and(b.f), bool_or(b.n > 3)
++└─ Scan: b
++'x', TRUE, TRUE
++'y', FALSE, FALSE
++NULL, NULL, 0
++NULL
++NULL, NULL
++FALSE, TRUE
++'x', 2
++'y', 2
++'y'
++'x'
++Error: invalid input: can't BOOL_AND 5
++Error: invalid input: can't BOOL_OR 1.5
++Error: invalid input: bool_and takes 1 argument
++Error: invalid input: bool_and takes 1 argument
++Error: invalid input: aggregate functions can't be nested
++Error: invalid input: unsupported use of *
+diff --git a/src/sql/testscripts/task/verify_create_if b/src/sql/testscripts/task/verify_create_if
+new file mode 100644
+index 0000000..3183a6c
+--- /dev/null
++++ b/src/sql/testscripts/task/verify_create_if
+@@ -0,0 +1,69 @@
++> CREATE TABLE IF NOT EXISTS c (id INT PRIMARY KEY, v INT)
++> INSERT INTO c VALUES (1, 10)
++---
++ok
++
++[plan,result]> CREATE TABLE IF NOT EXISTS c (id INT PRIMARY KEY, v STRING)
++> SELECT * FROM c
++---
++CreateTable: c
++CreateTable { name: "c" }
++1, 10
++
++!> CREATE TABLE c (id INT PRIMARY KEY)
++!> CREATE TABLE IF NOT EXISTS c (id INT PRIMARY KEY, v INT NULL NULL)
++!> CREATE TABLE IF NOT EXISTS c (id INT PRIMARY KEY, v INT DEFAULT 1 / 0)
++!> CREATE TABLE IF NOT EXISTS c (id INT PRIMARY KEY, v INT DEFAULT id)
++!> CREATE TABLE IF NOT EXISTS c (v INT)
++!> CREATE TABLE IF NOT EXISTS c (id INT PRIMARY KEY, v INT PRIMARY KEY)
++---
++Error: invalid input: table c already exists
++Error: invalid input: nullability already set for column v
++Error: invalid input: can't divide by zero
++Error: invalid input: expression must be constant, found column id
++Error: invalid input: no primary key for table c
++Error: invalid input: multiple primary keys for table c
++
++> CREATE TABLE IF NOT EXISTS c (id INT PRIMARY KEY, v STRING DEFAULT 1)
++!> CREATE TABLE IF NOT EXISTS c (id INT, v INT REFERENCES nosuch)
++---
++Error: invalid input: no primary key for table c
++
++!> CREATE TABLE IF NOT EXISTS m (id INT PRIMARY KEY, v INT DEFAULT 'x')
++!> CREATE TABLE IF NOT EXISTS r (id INT PRIMARY KEY, x INT REFERENCES missing)
++!> CREATE TABLE IF NOT EXISTS pk (id INT PRIMARY KEY NULL)
++!> SELECT * FROM pk
++---
++Error: invalid input: invalid default type STRING for INTEGER column v
++Error: invalid input: unknown table missing referenced by column x
++Error: invalid input: primary key id cannot be nullable
++Error: invalid input: table pk does not exist
++
++> CREATE TABLE IF NOT EXISTS ref (id INT PRIMARY KEY, cid INT REFERENCES c)
++!> INSERT INTO ref VALUES (1, 99)
++---
++Error: invalid input: reference 99 not in table c
++
++> CREATE TABLE IF NOT EXISTS "if" (id INT PRIMARY KEY)
++> CREATE TABLE IF NOT EXISTS "if" (id INT PRIMARY KEY)
++> SELECT COUNT(*) FROM "if"
++---
++0
++
++!> CREATE TABLE IF EXISTS v (id INT PRIMARY KEY)
++!> CREATE TABLE IF v (id INT PRIMARY KEY)
++!> CREATE TABLE IF NOT v (id INT PRIMARY KEY)
++!> CREATE TABLE IF NOT EXISTS (id INT PRIMARY KEY)
++!> CREATE TABLE v IF NOT EXISTS (id INT PRIMARY KEY)
++!> CREATE TABLE IF NOT EXISTS
++---
++Error: invalid input: expected token NOT, found EXISTS
++Error: invalid input: expected token NOT, found v
++Error: invalid input: expected token EXISTS, found v
++Error: invalid input: expected identifier, got (
++Error: invalid input: expected token (, found IF
++Error: invalid input: unexpected end of input
++
++[plan]> create table if not exists c (id int primary key)
++---
++CreateTable: c
+diff --git a/src/sql/testscripts/task/verify_delete_lookup b/src/sql/testscripts/task/verify_delete_lookup
+new file mode 100644
+index 0000000..efc7e29
+--- /dev/null
++++ b/src/sql/testscripts/task/verify_delete_lookup
+@@ -0,0 +1,22 @@
++> CREATE TABLE k (id INT PRIMARY KEY, v STRING INDEX)
++> INSERT INTO k VALUES (1, 'a'), (2, 'A'), (3, 'c'), (4, NULL), (5, 'e')
++---
++ok
++
++> SELECT id FROM k WHERE id = 3 OR id = 1 OR id = 3
++---
++3
++1
++
++[plan,result]> DELETE FROM k WHERE id = 5 OR id = 5
++---
++Delete: k
++└─ KeyLookup: k (5)
++Delete { count: 1 }
++
++> SELECT id FROM k ORDER BY id
++---
++1
++2
++3
++4
+diff --git a/src/sql/testscripts/task/verify_functions b/src/sql/testscripts/task/verify_functions
+new file mode 100644
+index 0000000..1d3f8dc
+--- /dev/null
++++ b/src/sql/testscripts/task/verify_functions
+@@ -0,0 +1,85 @@
++> SELECT ABS(-5), abs(-9223372036854775807), ABS(-2.5), ABS(-0.0), ABS(-INFINITY), ABS(NAN), ABS(NULL)
++> SELECT LENGTH(''), LENGTH('héllo'), LENGTH('👋👋'), LENGTH(NULL)
++> SELECT UPPER('aBc-1 é'), UPPER('straße'), LOWER('AbC-1 É'), LOWER('ÅNGSTRÖM'), UPPER(NULL), LOWER(NULL)
++> SELECT LOWER('ABC'), -ABS(-3), LENGTH(LOWER('ABC')) * 2
++!> SELECT ABS(-9223372036854775807 - 1)
++!> SELECT ABS('a')
++!> SELECT ABS(TRUE)
++!> SELECT LENGTH(1)
++!> SELECT LENGTH(2.5)
++!> SELECT LENGTH(FALSE)
++!> SELECT UPPER(1)
++!> SELECT UPPER(TRUE)
++!> SELECT LOWER(1.5)
++!> SELECT LOWER(FALSE)
++!> SELECT ABS()
++!> SELECT ABS(1, 2)
++!> SELECT LENGTH(1, 2)
++!> SELECT UPPER()
++!> SELECT LOWER(1, 2, 3)
++---
++5, 9223372036854775807, 2.5, 0.0, inf, NaN, NULL
++0, 5, 2, NULL
++'ABC-1 É', 'STRASSE', 'abc-1 é', 'ångström', NULL, NULL
++'abc', -3, 6
++Error: invalid input: integer overflow
++Error: invalid input: can't take absolute value of 'a'
++Error: invalid input: can't take absolute value of TRUE
++Error: invalid input: can't take length of 1
++Error: invalid input: can't take length of 2.5
++Error: invalid input: can't take length of FALSE
++Error: invalid input: can't uppercase 1
++Error: invalid input: can't uppercase TRUE
++Error: invalid input: can't lowercase 1.5
++Error: invalid input: can't lowercase FALSE
++Error: invalid input: unknown function abs with 0 arguments
++Error: invalid input: unknown function abs with 2 arguments
++Error: invalid input: unknown function length with 2 arguments
++Error: invalid input: unknown function upper with 0 arguments
++Error: invalid input: unknown function lower with 3 arguments
++
++> CREATE TABLE p (id INT PRIMARY KEY, name STRING, delta INT)
++> INSERT INTO p VALUES (1, 'Ann', -4), (2, 'bob', 3), (3, 'Éva', 7)
++---
++ok
++
++[plan]> SELECT ABS(delta), LENGTH(name), UPPER(name), LOWER(name), LENGTH(LOWER(name)) FROM p WHERE LENGTH(name) > ABS(-3)
++---
++Projection: abs(p.delta), length(p.name), upper(p.name), lower(p.name), length(lower(p.name))
++└─ Scan: p (length(p.name) > 3)
++
++[plan]> SELECT abs(delta + 1), -ABS(id), LENGTH(LOWER(name)) * 2 FROM p
++---
++Projection: abs((p.delta + 1)), -abs(p.id), length(lower(p.name)) * 2
++└─ Scan: p
++3, -1, 6
++4, -2, 6
++8, -3, 6
++
++!> SELECT ABS(name) FROM p
++!> SELECT ABS(name), id FROM p WHERE id > 0
++> SELECT id, SUM(ABS(delta)), ABS(SUM(delta)) FROM p GROUP BY id
++---
++Error: invalid input: can't take absolute value of 'Ann'
++Error: invalid input: can't take absolute value of 'Ann'
++1, 4, 4
++2, 3, 3
++3, 7, 7
++
++> SELECT id, ABS(SUM(delta)), SUM(ABS(delta)) FROM p GROUP BY id ORDER BY id
++> SELECT ABS(SUM(delta)) FROM p
++> SELECT name, LENGTH(name) FROM p WHERE id = 1
++---
++1, 4, 4
++2, 3, 3
++3, 7, 7
++6
++'Ann', 3
++
++> CREATE TABLE n (id INT PRIMARY KEY, n INT DEFAULT ABS(-7))
++schema n
++---
++CREATE TABLE n (
++  id INTEGER PRIMARY KEY,
++  n INTEGER DEFAULT 7
++)
+diff --git a/src/sql/testscripts/task/verify_insert_select b/src/sql/testscripts/task/verify_insert_select
+new file mode 100644
+index 0000000..409ad0d
+--- /dev/null
++++ b/src/sql/testscripts/task/verify_insert_select
+@@ -0,0 +1,106 @@
++> CREATE TABLE src (id INT PRIMARY KEY, name STRING, score INT)
++> INSERT INTO src VALUES (1, 'a', 10), (2, 'b', 30), (3, 'c', 20)
++> CREATE TABLE dst (id INT PRIMARY KEY, name STRING, score INT, bonus INT DEFAULT 0)
++> CREATE TABLE t3 (id INT PRIMARY KEY, name STRING, score INT)
++> CREATE TABLE t4 (id INT PRIMARY KEY, name STRING NOT NULL)
++---
++ok
++
++[result]> INSERT INTO dst SELECT id, name, score, 1 FROM src WHERE FALSE
++---
++Insert { count: 0 }
++
++[result]> INSERT INTO dst SELECT id + 10, name, score, 1 FROM src WHERE id < 3
++---
++Insert { count: 2 }
++
++[plan,result]> INSERT INTO dst (id, name) SELECT id + 200, name FROM src ORDER BY score DESC LIMIT 1
++---
++Insert: dst
++└─ Remap: #0, src.name (dropped: src.score)
++   └─ Limit: 1
++      └─ Order: src.score desc
++         └─ Projection: src.id + 200, src.name, src.score
++            └─ Scan: src
++Insert { count: 1 }
++
++[result]> INSERT INTO dst (id, name) SELECT id + 100, name FROM dst WHERE id < 20 OR id > 100
++---
++Insert { count: 3 }
++
++> SELECT * FROM dst ORDER BY id
++---
++11, 'a', 10, 1
++12, 'b', 30, 1
++111, 'a', NULL, 0
++112, 'b', NULL, 0
++202, 'b', NULL, 0
++302, 'b', NULL, 0
++
++[result]> INSERT INTO dst (id) SELECT id FROM src WHERE FALSE
++---
++Insert { count: 0 }
++
++[result]> INSERT INTO t3 SELECT id, name, score FROM src
++---
++Insert { count: 3 }
++
++[result]> INSERT INTO t3 SELECT id + 10, name, score FROM src ORDER BY id LIMIT 2
++---
++Insert { count: 2 }
++
++> SELECT * FROM t3 ORDER BY id
++---
++1, 'a', 10
++2, 'b', 30
++3, 'c', 20
++11, 'a', 10
++12, 'b', 30
++
++!> INSERT INTO dst SELECT id, name, score, 1 / (id - 2) FROM src
++!> INSERT INTO t3 SELECT id, name, score, 1 / (id - 2) FROM src
++!> INSERT INTO t3 SELECT id, name, score, 1 FROM src
++!> INSERT INTO t3 (id, name) SELECT id, name, score FROM src
++!> INSERT INTO t3 (id, name) SELECT id FROM src
++!> INSERT INTO t4 SELECT id FROM src
++!> INSERT INTO t4 SELECT id, NULL FROM src
++!> INSERT INTO t3 SELECT 'x', name, score FROM src
++!> INSERT INTO t3 SELECT 1, name, score FROM src
++!> INSERT INTO nosuch SELECT 1
++!> INSERT INTO t3 (id, nope) SELECT id, name FROM src
++!> INSERT INTO t3 (id, id) SELECT 1, 2 FROM src
++!> INSERT INTO t3 SELECT missing FROM src
++!> INSERT INTO t3 (SELECT * FROM src)
++!> INSERT INTO t3 SELECT
++!> INSERT INTO t3 SELECT * FROM src VALUES (1)
++!> INSERT INTO t3 VALUES (4, 'd', 4) SELECT 1
++!> INSERT INTO t3 SELECT * FROM src;;
++---
++Error: invalid input: can't divide by zero
++Error: invalid input: can't divide by zero
++Error: invalid input: too many values for table t3
++Error: invalid input: column and value counts do not match
++Error: invalid input: column and value counts do not match
++Error: invalid input: no value given for column name with no default
++Error: invalid input: NULL value not allowed for column name
++Error: invalid input: invalid datatype STRING for INTEGER column id
++Error: invalid input: primary key 1 already exists
++Error: invalid input: table nosuch does not exist
++Error: invalid input: unknown column nope in table t3
++Error: invalid input: column id given multiple times
++Error: invalid input: unknown column missing
++Error: invalid input: expected identifier, got SELECT
++Error: invalid input: unexpected end of input
++Error: invalid input: unexpected token VALUES
++Error: invalid input: unexpected token SELECT
++Error: invalid input: unexpected token ;
++
++> SELECT COUNT(*) FROM t3
++> SELECT COUNT(*) FROM dst
++---
++5
++6
++
++[result]> INSERT INTO t3 SELECT id + 30, name, score FROM src WHERE FALSE
++---
++Insert { count: 0 }
+diff --git a/src/sql/testscripts/task/verify_insert_star b/src/sql/testscripts/task/verify_insert_star
+new file mode 100644
+index 0000000..3414efc
+--- /dev/null
++++ b/src/sql/testscripts/task/verify_insert_star
+@@ -0,0 +1,26 @@
++> CREATE TABLE a (id INT PRIMARY KEY, name STRING)
++> CREATE TABLE b (id INT PRIMARY KEY, name STRING)
++> INSERT INTO a VALUES (1, 'x'), (2, 'y')
++> INSERT INTO b VALUES (1, 'p'), (3, 'q')
++---
++ok
++
++[result]> INSERT INTO b SELECT * FROM a WHERE id > 1
++---
++Insert { count: 1 }
++
++[plan]> INSERT INTO b SELECT a.id + 5, b.name FROM a JOIN b ON a.id = b.id
++---
++Insert: b
++└─ Projection: a.id + 5, b.name
++   └─ HashJoin: inner on a.id = b.id
++      ├─ Scan: a
++      └─ Scan: b
++
++> SELECT * FROM b ORDER BY id
++---
++1, 'p'
++2, 'y'
++3, 'q'
++6, 'p'
++7, 'y'
+diff --git a/src/sql/testscripts/task/verify_lookups b/src/sql/testscripts/task/verify_lookups
+new file mode 100644
+index 0000000..a3088ab
+--- /dev/null
++++ b/src/sql/testscripts/task/verify_lookups
+@@ -0,0 +1,50 @@
++> CREATE TABLE k (id INT PRIMARY KEY, v STRING INDEX, f FLOAT INDEX)
++> INSERT INTO k VALUES (1, 'a', -0.0), (2, 'A', NAN), (3, 'c', 1.5), (4, NULL, 2.5), (5, 'e', 0.0)
++---
++ok
++
++[plan]> SELECT id FROM k WHERE id = 3 OR id = 1 OR id = 3 OR id = 1
++[plan]> SELECT id FROM k WHERE v = 'a' OR v = 'c' OR v = 'a'
++[plan]> SELECT id FROM k WHERE v = 'a' OR v = 'A'
++[plan]> SELECT id FROM k WHERE v IS NULL OR v IS NULL
++[plan]> SELECT id FROM k WHERE f IS NAN OR f IS NAN
++[plan]> SELECT id FROM k WHERE f = -0.0 OR f = 0.0
++[plan]> SELECT id FROM k WHERE id = 1 OR id = 2 OR id = 3 OR id = 4 OR id = 5 OR id = 6 OR id = 7 OR id = 8 OR id = 9 OR id = 1
++[plan]> SELECT id FROM k WHERE id = 1 OR id = 2 OR id = 3 OR id = 4 OR id = 5 OR id = 6 OR id = 7 OR id = 8 OR id = 9 OR id = 10
++---
++Projection: k.id
++└─ KeyLookup: k (3, 1)
++3
++1
++Projection: k.id
++└─ IndexLookup: k.v ('a', 'c')
++1
++3
++Projection: k.id
++└─ IndexLookup: k.v ('a', 'A')
++1
++2
++Projection: k.id
++└─ IndexLookup: k.v (NULL)
++4
++Projection: k.id
++└─ IndexLookup: k.f (NaN)
++2
++Projection: k.id
++└─ IndexLookup: k.f (-0.0)
++1
++5
++Projection: k.id
++└─ KeyLookup: k (1, 2, 3, 4, 5, 6, 7, 8, 9)
++1
++2
++3
++4
++5
++Projection: k.id
++└─ KeyLookup: k (10 keys)
++1
++2
++3
++4
++5
+diff --git a/src/sql/testscripts/task/verify_not_like b/src/sql/testscripts/task/verify_not_like
+new file mode 100644
+index 0000000..09d8a02
+--- /dev/null
++++ b/src/sql/testscripts/task/verify_not_like
+@@ -0,0 +1,91 @@
++> SELECT 'abc' NOT LIKE 'a%'
++> SELECT 'abc' NOT LIKE 'b%'
++> SELECT 'abc' NOT LIKE 'ABC'
++> SELECT '' NOT LIKE '%'
++> SELECT NULL NOT LIKE 'a'
++> SELECT 'a' NOT LIKE NULL
++> SELECT NULL NOT LIKE NULL
++> SELECT 'a' not like 'b'
++> SELECT 'a' Not Like 'a'
++> SELECT 'b' NOT LIKE 'a' = TRUE
++> SELECT 'x' NOT LIKE 'y' IS NULL
++> SELECT 'ab' NOT LIKE 'a' AND FALSE
++> SELECT NOT 'ab' NOT LIKE 'a%'
++---
++FALSE
++TRUE
++TRUE
++FALSE
++NULL
++NULL
++NULL
++TRUE
++FALSE
++TRUE
++FALSE
++FALSE
++TRUE
++
++!> SELECT 1 NOT LIKE 'a'
++!> SELECT 'a' NOT LIKE 1
++!> SELECT TRUE NOT LIKE NULL
++!> SELECT 'a' = 'a' NOT LIKE 'b'
++!> SELECT 'a' NOT LIKE 'a' NOT LIKE 'b'
++!> SELECT 'a' NOT LIKE 'b' LIKE 'c'
++!> SELECT 1 + 1 NOT LIKE 'a'
++!> SELECT 1 NOT 2
++!> SELECT 'a' NOT
++!> SELECT 'a' NOT NOT LIKE 'b'
++!> SELECT NOT LIKE 'a'
++!> SELECT 'a' NOT LIKE
++---
++Error: invalid input: can't LIKE 1 and 'a'
++Error: invalid input: can't LIKE 'a' and 1
++Error: invalid input: can't LIKE TRUE and NULL
++Error: invalid input: can't LIKE TRUE and 'b'
++Error: invalid input: can't LIKE FALSE and 'b'
++Error: invalid input: can't LIKE TRUE and 'c'
++Error: invalid input: can't LIKE 2 and 'a'
++Error: invalid input: unexpected token NOT
++Error: invalid input: unexpected token NOT
++Error: invalid input: unexpected token NOT
++Error: invalid input: expected expression atom, found LIKE
++Error: invalid input: unexpected end of input
++
++> CREATE TABLE t (id INT PRIMARY KEY, s STRING)
++> INSERT INTO t VALUES (1, 'abc'), (2, 'bcd'), (3, NULL)
++> SELECT id FROM t WHERE s NOT LIKE 'a%'
++> SELECT id, s NOT LIKE 'b%' FROM t ORDER BY id
++[plan]> SELECT id FROM t WHERE s NOT LIKE 'a%'
++[plan]> SELECT s NOT LIKE 'b%' AND id > 0 FROM t
++!> SELECT * FROM t WHERE s NOT 'a'
++---
++2
++1, TRUE
++2, FALSE
++3, NULL
++Projection: t.id
++└─ Scan: t (NOT t.s LIKE 'a%')
++2
++Projection: NOT t.s LIKE 'b%' AND t.id > 0
++└─ Scan: t
++TRUE
++FALSE
++NULL
++Error: invalid input: unexpected token NOT
++
++> CREATE TABLE d (id INT PRIMARY KEY, n INT DEFAULT 1 NOT NULL, b BOOLEAN DEFAULT 'abc' NOT LIKE 'a%' NOT NULL, c BOOLEAN DEFAULT 'abc' NOT LIKE 'x%' NULL)
++schema d
++!> INSERT INTO d (id, b) VALUES (2, NULL)
++!> CREATE TABLE e (id INT PRIMARY KEY, n INT DEFAULT 1 NOT 2)
++!> CREATE TABLE e (id INT PRIMARY KEY, n INT DEFAULT 1 NOT NULL NOT NULL)
++---
++CREATE TABLE d (
++  id INTEGER PRIMARY KEY,
++  n INTEGER NOT NULL DEFAULT 1,
++  b BOOLEAN NOT NULL DEFAULT FALSE,
++  c BOOLEAN DEFAULT TRUE
++)
++Error: invalid input: NULL value not allowed for column b
++Error: invalid input: expected token NULL, found 2
++Error: invalid input: nullability already set for column n
+diff --git a/src/sql/testscripts/task/verify_txn b/src/sql/testscripts/task/verify_txn
+new file mode 100644
+index 0000000..7e00b1c
+--- /dev/null
++++ b/src/sql/testscripts/task/verify_txn
+@@ -0,0 +1,30 @@
++> CREATE TABLE u (id INT PRIMARY KEY)
++> INSERT INTO u VALUES (1)
++---
++ok
++
++> BEGIN READ ONLY
++> CREATE TABLE IF NOT EXISTS u (id INT PRIMARY KEY, x INT)
++!> CREATE TABLE IF NOT EXISTS z (id INT PRIMARY KEY)
++!> CREATE TABLE u (id INT PRIMARY KEY)
++> COMMIT
++---
++Error: read-only transaction
++Error: invalid input: table u already exists
++
++> BEGIN
++> DROP TABLE u
++> CREATE TABLE IF NOT EXISTS u (id INT PRIMARY KEY, name STRING)
++> INSERT INTO u VALUES (5, 'five')
++> SELECT * FROM u
++> ROLLBACK
++> SELECT * FROM u
++---
++5, 'five'
++1
++
++> CREATE TABLE IF NOT EXISTS w (id INT PRIMARY KEY)
++> INSERT INTO w VALUES (7)
++> SELECT * FROM w
++---
++7
+diff --git a/src/sql/types/expression.rs b/src/sql/types/expression.rs
+index 7312de1..9a1a877 100644
+--- a/src/sql/types/expression.rs
++++ b/src/sql/types/expression.rs
+@@ -61,6 +61,15 @@ pub enum Expression {
+ 
+     // a LIKE b: checks if a string matches a pattern.
+     Like(Box<Expression>, Box<Expression>),
++
++    /// ABS(a): the absolute value of a number.
++    Abs(Box<Expression>),
++    /// LENGTH(a): the number of characters in a string.
++    Length(Box<Expression>),
++    /// LOWER(a): the string converted to lower case.
++    Lower(Box<Expression>),
++    /// UPPER(a): the string converted to upper case.
++    Upper(Box<Expression>),
+ }
+ 
+ impl Expression {
+@@ -204,6 +213,36 @@ impl Expression {
+                 (String(_), Null) | (Null, String(_)) | (Null, Null) => Null,
+                 (lhs, rhs) => return errinput!("can't LIKE {lhs} and {rhs}"),
+             },
++
++            // Absolute value. Inputs must be numbers. Errors on integer overflow.
++            Self::Abs(expr) => match expr.evaluate(row)? {
++                Integer(i) => match i.checked_abs() {
++                    Some(i) => Integer(i),
++                    None => return errinput!("integer overflow"),
++                },
++                Float(f) => Float(f.abs()),
++                Null => Null,
++                value => return errinput!("can't take absolute value of {value}"),
++            },
++
++            // Number of characters (Unicode code points) in a string.
++            Self::Length(expr) => match expr.evaluate(row)? {
++                String(s) => Integer(s.chars().count() as i64),
++                Null => Null,
++                value => return errinput!("can't take length of {value}"),
++            },
++
++            // Case conversion using the Unicode case mapping.
++            Self::Lower(expr) => match expr.evaluate(row)? {
++                String(s) => String(s.to_lowercase()),
++                Null => Null,
++                value => return errinput!("can't lowercase {value}"),
++            },
++            Self::Upper(expr) => match expr.evaluate(row)? {
++                String(s) => String(s.to_uppercase()),
++                Null => Null,
++                value => return errinput!("can't uppercase {value}"),
++            },
+         })
+     }
+ 
+@@ -227,12 +266,16 @@ impl Expression {
+             | Self::Remainder(lhs, rhs)
+             | Self::Subtract(lhs, rhs) => lhs.walk(visitor) && rhs.walk(visitor),
+ 
+-            Self::Factorial(expr)
++            Self::Abs(expr)
++            | Self::Factorial(expr)
+             | Self::Identity(expr)
+             | Self::Is(expr, _)
++            | Self::Length(expr)
++            | Self::Lower(expr)
+             | Self::Negate(expr)
+             | Self::Not(expr)
+-            | Self::SquareRoot(expr) => expr.walk(visitor),
++            | Self::SquareRoot(expr)
++            | Self::Upper(expr) => expr.walk(visitor),
+ 
+             Self::Constant(_) | Self::Column(_) => true,
+         }
+@@ -274,11 +317,15 @@ impl Expression {
+             Self::SquareRoot(expr) => Self::SquareRoot(xform(expr)?),
+             Self::Subtract(lhs, rhs) => Self::Subtract(xform(lhs)?, xform(rhs)?),
+ 
++            Self::Abs(expr) => Self::Abs(xform(expr)?),
+             Self::Factorial(expr) => Self::Factorial(xform(expr)?),
+             Self::Identity(expr) => Self::Identity(xform(expr)?),
+             Self::Is(expr, value) => Self::Is(xform(expr)?, value),
++            Self::Length(expr) => Self::Length(xform(expr)?),
++            Self::Lower(expr) => Self::Lower(xform(expr)?),
+             Self::Negate(expr) => Self::Negate(xform(expr)?),
+             Self::Not(expr) => Self::Not(xform(expr)?),
++            Self::Upper(expr) => Self::Upper(xform(expr)?),
+ 
+             expr @ (Self::Constant(_) | Self::Column(_)) => expr,
+         };
+@@ -498,6 +545,11 @@ impl<'a> Display for ExpressionDisplay<'a> {
+             SquareRoot(expr) => write!(f, "sqrt({})", group(expr))?,
+             Subtract(lhs, rhs) => write!(f, "{} - {}", group(lhs), group(rhs))?,
+ 
++            Abs(expr) => write!(f, "abs({})", group(expr))?,
++            Length(expr) => write!(f, "length({})", group(expr))?,
++            Lower(expr) => write!(f, "lower({})", group(expr))?,
++            Upper(expr) => write!(f, "upper({})", group(expr))?,
++
+             Like(lhs, rhs) => write!(f, "{} LIKE {}", group(lhs), group(rhs))?,
+         }
+ 
+@@ -519,7 +571,8 @@ impl<'a> ExpressionDisplay<'a> {
+     fn precedence(expr: &Expression) -> u8 {
+         use Expression::*;
+         match expr {
+-            Column(_) | Constant(_) | SquareRoot(_) => 11,
++            Column(_) | Constant(_) | SquareRoot(_) | Abs(_) | Length(_) | Lower(_)
++            | Upper(_) => 11,
+             Identity(_) | Negate(_) => 10,
+             Factorial(_) => 9,
+             Exponentiate(_, _) => 8,
+diff --git a/tests/scripts/task/release_cluster b/tests/scripts/task/release_cluster
+new file mode 100644
+index 0000000..377dae1
+--- /dev/null
++++ b/tests/scripts/task/release_cluster
+@@ -0,0 +1,35 @@
++# Release notes over a real cluster: the new statements go through Raft.
++
++cluster nodes=3
++---
++ok
++
++> CREATE TABLE IF NOT EXISTS item (id INT PRIMARY KEY, name STRING, price INT)
++> CREATE TABLE IF NOT EXISTS item (id INT PRIMARY KEY)
++> INSERT INTO item VALUES (1, 'Apple', -5), (2, 'pear', 12), (3, 'Plum', 20)
++---
++ok
++
++> INSERT INTO item SELECT id + 10, UPPER(name), ABS(price) FROM item WHERE price > 0 OR LENGTH(name) > 4
++[result]> INSERT INTO item (id, name) SELECT id + 20, LOWER(name) FROM item WHERE id = 1 ORDER BY id LIMIT 1
++---
++Insert { count: 1 }
++
++c2:> SELECT id, name, price FROM item ORDER BY id
++---
++c2: 1, 'Apple', -5
++c2: 2, 'pear', 12
++c2: 3, 'Plum', 20
++c2: 11, 'APPLE', 5
++c2: 12, 'PEAR', 12
++c2: 13, 'PLUM', 20
++c2: 21, 'apple', NULL
++
++c1:> SELECT id FROM item WHERE id = 3 OR id = 1 OR id = 3
++---
++c1: 3
++c1: 1
++
++c1:!> INSERT INTO item SELECT id, name, price FROM item WHERE id = 1
++---
++c1: Error: invalid input: primary key 1 already exists

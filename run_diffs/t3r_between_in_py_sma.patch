@@ -1,0 +1,181 @@
+diff --git a/tests/sql/parser/test_lexer.py b/tests/sql/parser/test_lexer.py
+index c512aed..58e0d7c 100644
+--- a/tests/sql/parser/test_lexer.py
++++ b/tests/sql/parser/test_lexer.py
+@@ -254,7 +254,7 @@ class TestLexer(unittest.TestCase):
+     def test_keywords(self) -> None:
+         """All keywords are lexed case-insensitively, display as uppercase,
+         and can't be used as identifiers unless quoted."""
+-        self.assertEqual(len(Keyword), 75)
++        self.assertEqual(len(Keyword), 77)
+         for keyword in Keyword:
+             with self.subTest(keyword=keyword):
+                 self.assertEqual(Keyword.try_from(keyword.value), keyword)
+diff --git a/toydb/sql/parser/lexer.py b/toydb/sql/parser/lexer.py
+index babd054..3166dc2 100644
+--- a/toydb/sql/parser/lexer.py
++++ b/toydb/sql/parser/lexer.py
+@@ -283,6 +283,7 @@ class Keyword(enum.Enum):
+     As = "as"
+     Asc = "asc"
+     Begin = "begin"
++    Between = "between"
+     Bool = "bool"
+     Boolean = "boolean"
+     By = "by"
+@@ -305,6 +306,7 @@ class Keyword(enum.Enum):
+     Having = "having"
+     If = "if"
+     Import = "import"
++    In = "in"
+     Index = "index"
+     Infinity = "infinity"
+     Inner = "inner"
+diff --git a/toydb/sql/parser/parser.py b/toydb/sql/parser/parser.py
+index bb84b34..808c9c2 100644
+--- a/toydb/sql/parser/parser.py
++++ b/toydb/sql/parser/parser.py
+@@ -44,9 +44,18 @@ class Peekable[T]:
+             raise item
+         return item
+ 
++    def peek2(self) -> T | None:
++        """Returns the item after the next one without consuming anything, or
++        None if exhausted or if it is an error (which is raised on consumption)."""
++        self.peek()
++        if len(self.peeked) < 2:
++            self.peeked.append(self._fetch())
++        item = self.peeked[1]
++        return None if isinstance(item, Error) else item
++
+     def next(self) -> T | None:
+         """Consumes and returns the next item, or None if exhausted."""
+-        item = self.peeked.pop() if self.peeked else self._fetch()
++        item = self.peeked.pop(0) if self.peeked else self._fetch()
+         if isinstance(item, Error):
+             raise item
+         return item
+@@ -66,6 +75,8 @@ class Parser:
+     def __init__(self, input: str) -> None:
+         """Creates a new parser for the given raw SQL string."""
+         self.lexer: Peekable[Token] = Peekable(Lexer(input))
++        self.default_top = False
++        """True while parsing a column DEFAULT expression outside any parentheses."""
+ 
+     @staticmethod
+     def parse(statement: str) -> ast.Statement:
+@@ -311,7 +322,11 @@ class Parser:
+                         raise errinput(f"nullability already set for column {column.name}")
+                     column.nullable = False
+                 case Keyword.Default:
+-                    column.default = self.parse_expression()
++                    saved, self.default_top = self.default_top, True
++                    try:
++                        column.default = self.parse_expression()
++                    finally:
++                        self.default_top = saved
+                 case Keyword.Unique:
+                     column.unique = True
+                 case Keyword.Index:
+@@ -725,7 +740,12 @@ class Parser:
+         # The right-hand side expression parsing will recursively apply any
+         # infix operators at or above this operator's precedence to the
+         # right-hand side.
+-        while (infix := self.parse_infix_operator_at(min_precedence)) is not None:
++        while True:
++            if (between_in := self.parse_between_in_at(min_precedence, lhs)) is not None:
++                lhs = between_in
++                continue
++            if (infix := self.parse_infix_operator_at(min_precedence)) is None:
++                break
+             next_precedence = infix.precedence() + infix.associativity()
+             rhs = self.parse_expression_at(next_precedence)
+             lhs = infix.into_expression(lhs, rhs)
+@@ -737,6 +757,55 @@ class Parser:
+ 
+         return lhs
+ 
++    def parse_between_in_at(
++        self, min_precedence: "Precedence", lhs: ast.Expression
++    ) -> ast.Expression | None:
++        """Parses [NOT] BETWEEN a AND b or [NOT] IN (...) after lhs, if
++        present and its precedence (4, like =) is at least min_precedence.
++        Desugars into the equivalent comparison expression."""
++        token = self.peek()
++        negate = False
++        if token == Token.Keyword(Keyword.Not):
++            if min_precedence > 4:
++                return None
++            if self.lexer.peek2() not in (
++                Token.Keyword(Keyword.Between),
++                Token.Keyword(Keyword.In),
++            ):
++                if self.default_top:
++                    return None
++                self.next()
++                raise errinput(f"unexpected token {self.next()}")
++            self.next()
++            negate = True
++            token = self.peek()
++        if token not in (Token.Keyword(Keyword.Between), Token.Keyword(Keyword.In)):
++            return None
++        if min_precedence > 4:
++            return None
++        self.next()
++        op = ast.Operator
++        mk = ast.Expression.from_operator
++        if token == Token.Keyword(Keyword.Between):
++            low = self.parse_expression_at(5)
++            self.expect(Keyword.And)
++            high = self.parse_expression_at(5)
++            result = mk(op.And(mk(op.GreaterThanOrEqual(lhs, low)), mk(op.LessThanOrEqual(lhs, high))))
++        else:
++            self.expect(Token.OpenParen())
++            saved, self.default_top = self.default_top, False
++            try:
++                items = [self.parse_expression()]
++                while self.next_is(Token.Comma()):
++                    items.append(self.parse_expression())
++                self.expect(Token.CloseParen())
++            finally:
++                self.default_top = saved
++            result = mk(op.Equal(lhs, items[0]))
++            for item in items[1:]:
++                result = mk(op.Or(result, mk(op.Equal(lhs, item))))
++        return mk(op.Not(result)) if negate else result
++
+     def parse_expression_atom(self) -> ast.Expression:
+         """Parses an expression atom. This is either:
+ 
+@@ -772,10 +841,14 @@ class Parser:
+             # Function call.
+             case Token.Ident(name) if self.next_is(Token.OpenParen()):
+                 args: list[ast.Expression] = []
+-                while not self.next_is(Token.CloseParen()):
+-                    if args:
+-                        self.expect(Token.Comma())
+-                    args.append(self.parse_expression())
++                saved, self.default_top = self.default_top, False
++                try:
++                    while not self.next_is(Token.CloseParen()):
++                        if args:
++                            self.expect(Token.Comma())
++                        args.append(self.parse_expression())
++                finally:
++                    self.default_top = saved
+                 return ast.Expression.Function(name, tuple(args))
+ 
+             # Column name, either qualified as table.column or unqualified.
+@@ -786,7 +859,11 @@ class Parser:
+ 
+             # Parenthesized expression.
+             case Token.OpenParen():
+-                expr = self.parse_expression()
++                saved, self.default_top = self.default_top, False
++                try:
++                    expr = self.parse_expression()
++                finally:
++                    self.default_top = saved
+                 self.expect(Token.CloseParen())
+                 return expr
+ 

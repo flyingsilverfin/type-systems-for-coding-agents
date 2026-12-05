@@ -1,0 +1,1350 @@
+diff --git a/tests/sql/parser/test_lexer.py b/tests/sql/parser/test_lexer.py
+index bcc4508..9e43d33 100644
+--- a/tests/sql/parser/test_lexer.py
++++ b/tests/sql/parser/test_lexer.py
+@@ -275,7 +275,7 @@ class TestLexer(unittest.TestCase):
+     def test_keywords(self) -> None:
+         """All keywords are lexed case-insensitively, display as uppercase,
+         and can't be used as identifiers unless quoted."""
+-        self.assertEqual(len(Keyword), 87)
++        self.assertEqual(len(Keyword), 88)
+         for keyword in Keyword:
+             with self.subTest(keyword=keyword):
+                 self.assertEqual(Keyword.try_from(keyword.value), keyword)
+diff --git a/toydb/sql/execution/aggregator.py b/toydb/sql/execution/aggregator.py
+index 75c0bdb..f484b76 100644
+--- a/toydb/sql/execution/aggregator.py
++++ b/toydb/sql/execution/aggregator.py
+@@ -11,7 +11,7 @@ from toydb.error import panic
+ from toydb.iter import IntoIter, Map
+ from toydb.sql.planner import Aggregate
+ from toydb.sql.types import Expression, Row, Rows, Value
+-from toydb.storage.btree import BTreeMap
++from toydb.storage.btree import BTreeMap, BTreeSet
+ 
+ 
+ @dataclass(frozen=True)
+@@ -93,7 +93,18 @@ class Accumulator(ABC):
+ 
+     @staticmethod
+     def new(aggregate: Aggregate) -> "Accumulator":
+-        """Creates a new accumulator from an aggregate kind."""
++        """Creates a new accumulator from an aggregate kind. A DISTINCT
++        aggregate wraps the accumulator of the plain aggregate, and only
++        passes on each distinct value once."""
++        accumulator = Accumulator.new_plain(aggregate)
++        if aggregate.distinct:
++            return Distinct(accumulator, BTreeSet())
++        return accumulator
++
++    @staticmethod
++    def new_plain(aggregate: Aggregate) -> "Accumulator":
++        """Creates a new accumulator from an aggregate kind, ignoring
++        DISTINCT."""
+         match aggregate:
+             case Aggregate.Average():
+                 return Average(count=0, sum=Value.Integer(0))
+@@ -114,6 +125,13 @@ class Accumulator(ABC):
+         if value == Value.Null():
+             return self
+         match self:
++            case Distinct(inner, seen):
++                # Values are duplicates if they'd be in the same GROUP BY
++                # bucket. The set of seen values is only used by this
++                # accumulator, so it is updated in place.
++                if not seen.insert(Bucket((value,))):
++                    return self
++                return Distinct(inner.add(value), seen)
+             case Average(count, sum):
+                 return Average(count + 1, sum.checked_add(value))
+             case Count(count):
+@@ -140,6 +158,8 @@ class Accumulator(ABC):
+     def value(self) -> Value:
+         """Returns the aggregate value."""
+         match self:
++            case Distinct(inner):
++                return inner.value()
+             case Average(count=0):
+                 return Value.Null()
+             case Average(count, sum):
+@@ -180,6 +200,14 @@ class Sum(Accumulator):
+     value_: Value | None
+ 
+ 
++@dataclass(frozen=True)
++class Distinct(Accumulator):
++    """A DISTINCT aggregate: accumulates each distinct value only once."""
++
++    inner: Accumulator
++    seen: BTreeSet[Bucket]
++
++
+ Accumulator.Average = Average
+ Accumulator.Count = Count
+ Accumulator.Max = Max
+diff --git a/toydb/sql/execution/digest.py b/toydb/sql/execution/digest.py
+index de13352..e5f7639 100644
+--- a/toydb/sql/execution/digest.py
++++ b/toydb/sql/execution/digest.py
+@@ -155,7 +155,7 @@ def format_select(select: ast.Select) -> str:
+         format_expr(expr) + (f" AS {format_ident(alias)}" if alias is not None else "")
+         for expr, alias in select.select
+     )
+-    output = f"SELECT {items}"
++    output = f"SELECT {'DISTINCT ' if select.distinct else ''}{items}"
+     if select.from_:
+         output += f" FROM {', '.join(map(format_from, select.from_))}"
+     output += format_where(select.where)
+@@ -233,8 +233,9 @@ def format_expr(expr: ast.Expression) -> str:
+             return "?"
+         case ast.Expression.Parameter(number):
+             return f"${number}"
+-        case ast.Expression.Function(name, args):
+-            return f"{format_ident(name)}({format_exprs(list(args))})"
++        case ast.Expression.Function(name, args, distinct):
++            prefix = "DISTINCT " if distinct else ""
++            return f"{format_ident(name)}({prefix}{format_exprs(list(args))})"
+         case ast.Expression.Operator(op):
+             pass
+         case _:
+diff --git a/toydb/sql/execution/executor.py b/toydb/sql/execution/executor.py
+index 00e510a..8eb8598 100644
+--- a/toydb/sql/execution/executor.py
++++ b/toydb/sql/execution/executor.py
+@@ -9,13 +9,13 @@ from functools import cmp_to_key
+ from typing import ClassVar
+ 
+ from toydb.error import errinput, panic
+-from toydb.iter import Empty, FilterMap, IntoIter, Map, Skip, Take
++from toydb.iter import Clonable, CloneIterator, Empty, FilterMap, IntoIter, Map, Skip, Take
+ from toydb.sql.engine import Transaction
+-from toydb.sql.execution.aggregator import Aggregator
++from toydb.sql.execution.aggregator import Aggregator, Bucket
+ from toydb.sql.execution.join import HashJoiner, NestedLoopJoiner
+ from toydb.sql.planner import Direction, Node, Plan
+ from toydb.sql.types import Expression, Label, Row, Rows, Table, Value
+-from toydb.storage.btree import BTreeMap
++from toydb.storage.btree import BTreeMap, BTreeSet
+ 
+ 
+ class Executor:
+@@ -109,6 +109,10 @@ class Executor:
+                 aggregator.add_rows(source)
+                 return aggregator.into_rows()
+ 
++            # SELECT DISTINCT: removes duplicate rows, keeping the first one.
++            case Node.Distinct(source_node):
++                return DistinctRows(self.execute_node(source_node))
++
+             # WHERE and similar filtering.
+             case Node.Filter(source_node, predicate):
+                 source = self.execute_node(source_node)
+@@ -302,6 +306,26 @@ class Executor:
+         return IntoIter([row for row, _ in rows])
+ 
+ 
++class DistinctRows(CloneIterator[Row]):
++    """Emits the source rows, skipping rows that are duplicates of an earlier
++    row. Rows are duplicates if they are in the same GROUP BY bucket, i.e. if
++    their values compare equal by `Value.cmp` (so NULL equals NULL and NaN
++    equals NaN)."""
++
++    def __init__(self, source: Clonable[Row], seen: BTreeSet[Bucket] | None = None) -> None:
++        self.source = source
++        self.seen: BTreeSet[Bucket] = seen if seen is not None else BTreeSet()
++
++    def __next__(self) -> Row:
++        while True:
++            row = next(self.source)
++            if self.seen.insert(Bucket(tuple(row))):
++                return row
++
++    def clone(self) -> "DistinctRows":
++        return DistinctRows(self.source.clone(), BTreeSet(self.seen))
++
++
+ class ExecutionResult(ABC):
+     """A plan execution result."""
+ 
+diff --git a/toydb/sql/execution/json.py b/toydb/sql/execution/json.py
+index 31fb7a4..63f951e 100644
+--- a/toydb/sql/execution/json.py
++++ b/toydb/sql/execution/json.py
+@@ -130,6 +130,8 @@ def node_to_json(node: Node) -> JSON:
+                 "aggregates": [aggregate_to_json(agg, source) for agg in aggregates],
+                 "source": node_to_json(source),
+             }
++        case Node.Distinct(source):
++            return {"node": "distinct", "source": node_to_json(source)}
+         case Node.Filter(source, predicate):
+             return {
+                 "node": "filter",
+@@ -244,7 +246,8 @@ def aggregate_to_json(aggregate: Aggregate, node: Node) -> JSON:
+             name = "sum"
+         case _:
+             panic(f"unknown aggregate {aggregate!r}")
+-    return {"op": f"{name}(_)", "args": [expression_to_json(aggregate.expr(), node)]}
++    template = f"{name}(distinct _)" if aggregate.distinct else f"{name}(_)"
++    return {"op": template, "args": [expression_to_json(aggregate.expr(), node)]}
+ 
+ 
+ def expression_to_json(expr: Expression, node: ColumnLabels) -> JSON:
+diff --git a/toydb/sql/parser/ast.py b/toydb/sql/parser/ast.py
+index d70c9b9..c9fdffb 100644
+--- a/toydb/sql/parser/ast.py
++++ b/toydb/sql/parser/ast.py
+@@ -231,12 +231,16 @@ class Select(Statement):
+     """OFFSET: row offset to start from."""
+     limit: "Expression | None"
+     """LIMIT: maximum number of rows to return."""
++    distinct: bool = False
++    """SELECT DISTINCT: if true, duplicate result rows are removed."""
+ 
+     def fmt_debug(self, pretty: bool = False) -> str:
+         select = [(expr, Raw(debug_option(alias, pretty))) for expr, alias in self.select]
++        distinct = [("distinct", self.distinct)] if self.distinct else []
+         return debug_struct(
+             "Select",
+             [
++                *distinct,
+                 ("select", select),
+                 ("from", self.from_),
+                 ("where", Raw(debug_option(self.where, pretty))),
+@@ -647,8 +651,8 @@ class Expression(ABC):
+                     case _:
+                         raise AssertionError(f"unknown operator {op!r}")
+ 
+-            case Function(name, args):
+-                expr = Function(name, tuple(xform(arg) for arg in args))
++            case Function(name, args, distinct):
++                expr = Function(name, tuple(xform(arg) for arg in args), distinct)
+ 
+             case All() | ExpressionColumn() | ExpressionLiteral() | Parameter():
+                 expr = self
+@@ -767,8 +771,12 @@ class Function(Expression):
+ 
+     name: str
+     args: tuple[Expression, ...]
++    distinct: bool = False
++    """If true, the function was called with DISTINCT, e.g. COUNT(DISTINCT x)."""
+ 
+     def fmt_debug(self, pretty: bool = False) -> str:
++        if self.distinct:
++            return debug_tuple("Function", [self.name, list(self.args), self.distinct], pretty)
+         return debug_tuple("Function", [self.name, list(self.args)], pretty)
+ 
+ 
+diff --git a/toydb/sql/parser/format.py b/toydb/sql/parser/format.py
+index df5c512..cbee7b5 100644
+--- a/toydb/sql/parser/format.py
++++ b/toydb/sql/parser/format.py
+@@ -174,7 +174,7 @@ def format_select(select: ast.Select) -> list[str]:
+         format_expr(expr) + (f" AS {format_name(alias)}" if alias is not None else "")
+         for expr, alias in select.select
+     )
+-    lines = [f"SELECT {items}"]
++    lines = [f"SELECT {'DISTINCT ' if select.distinct else ''}{items}"]
+     if select.from_:
+         lines += format_from_clause(select.from_)
+     lines += format_where(select.where)
+@@ -262,8 +262,9 @@ def format_expr(expr: ast.Expression) -> str:
+             return format_literal(literal)
+         case ast.Expression.Parameter(number):
+             return f"${number}"
+-        case ast.Expression.Function(name, args):
+-            return f"{format_name(name)}({format_exprs(list(args))})"
++        case ast.Expression.Function(name, args, distinct):
++            prefix = "DISTINCT " if distinct else ""
++            return f"{format_name(name)}({prefix}{format_exprs(list(args))})"
+         case ast.Expression.Operator(op):
+             pass
+         case _:
+diff --git a/toydb/sql/parser/lexer.py b/toydb/sql/parser/lexer.py
+index a79656b..7389bbe 100644
+--- a/toydb/sql/parser/lexer.py
++++ b/toydb/sql/parser/lexer.py
+@@ -310,6 +310,7 @@ class Keyword(enum.Enum):
+     Delete = "delete"
+     Desc = "desc"
+     Describe = "describe"
++    Distinct = "distinct"
+     Double = "double"
+     Drop = "drop"
+     Estimate = "estimate"
+diff --git a/toydb/sql/parser/parser.py b/toydb/sql/parser/parser.py
+index b0bf9c3..982d109 100644
+--- a/toydb/sql/parser/parser.py
++++ b/toydb/sql/parser/parser.py
+@@ -564,7 +564,7 @@ class Parser:
+     def parse_select(self) -> ast.Select:
+         """Parses a SELECT statement."""
+         # NB: the clauses are parsed in this order, i.e. LIMIT before OFFSET.
+-        select = self.parse_select_clause()
++        distinct, select = self.parse_select_clause()
+         from_ = self.parse_from_clause()
+         where = self.parse_where_clause()
+         group_by = self.parse_group_by_clause()
+@@ -581,11 +581,14 @@ class Parser:
+             order_by=order_by,
+             offset=offset,
+             limit=limit,
++            distinct=distinct,
+         )
+ 
+-    def parse_select_clause(self) -> list[tuple[ast.Expression, str | None]]:
+-        """Parses a SELECT clause."""
++    def parse_select_clause(self) -> tuple[bool, list[tuple[ast.Expression, str | None]]]:
++        """Parses a SELECT clause, returning whether it is SELECT DISTINCT and
++        the select list."""
+         self.expect(Keyword.Select)
++        distinct = self.next_is(Keyword.Distinct)
+         select: list[tuple[ast.Expression, str | None]] = []
+         while True:
+             expr = self.parse_expression()
+@@ -597,7 +600,7 @@ class Parser:
+             select.append((expr, alias))
+             if not self.next_is(Token.Comma()):
+                 break
+-        return select
++        return distinct, select
+ 
+     def parse_from_clause(self) -> list[ast.From]:
+         """Parses a FROM clause, if present."""
+@@ -882,11 +885,15 @@ class Parser:
+             # Function call.
+             case Token.Ident(name) if self.next_is(Token.OpenParen()):
+                 args: list[ast.Expression] = []
++                # DISTINCT must be followed by an argument expression.
++                distinct = self.next_is(Keyword.Distinct)
++                if distinct:
++                    args.append(self.parse_expression())
+                 while not self.next_is(Token.CloseParen()):
+                     if args:
+                         self.expect(Token.Comma())
+                     args.append(self.parse_expression())
+-                return ast.Expression.Function(name, tuple(args))
++                return ast.Expression.Function(name, tuple(args), distinct)
+ 
+             # Parameter of a prepared statement.
+             case Token.Parameter(n):
+diff --git a/toydb/sql/planner/describe.py b/toydb/sql/planner/describe.py
+index 38d9f64..e1488bb 100644
+--- a/toydb/sql/planner/describe.py
++++ b/toydb/sql/planner/describe.py
+@@ -125,7 +125,8 @@ def describe_column(node: Node, index: int) -> tuple[DataType | None, bool]:
+ 
+         # Views and simple nodes pass through the source columns.
+         case (
+-            Node.Filter(source=source)
++            Node.Distinct(source=source)
++            | Node.Filter(source=source)
+             | Node.Limit(source=source)
+             | Node.Offset(source=source)
+             | Node.Order(source=source)
+diff --git a/toydb/sql/planner/estimate.py b/toydb/sql/planner/estimate.py
+index c369eaf..9790436 100644
+--- a/toydb/sql/planner/estimate.py
++++ b/toydb/sql/planner/estimate.py
+@@ -119,6 +119,14 @@ class Estimator:
+             case Node.Offset(source, offset):
+                 rows = max(self.estimate_node(source, lines) - offset, 0.0)
+ 
++            # Distinct emits one row per distinct combination of values.
++            case Node.Distinct(source):
++                source_rows = self.estimate_node(source, lines)
++                groups = 1.0
++                for index in range(source.columns()):
++                    groups *= self.group_count(Expression.Column(index), source)
++                rows = min(source_rows, groups)
++
+             # Aggregates emit one row per group.
+             case Node.Aggregate(source, group_by):
+                 source_rows = self.estimate_node(source, lines)
+@@ -314,7 +322,8 @@ class Estimator:
+ 
+             # Views and simple nodes pass through the source columns.
+             case (
+-                Node.Filter(source=source)
++                Node.Distinct(source=source)
++                | Node.Filter(source=source)
+                 | Node.Limit(source=source)
+                 | Node.Offset(source=source)
+                 | Node.Order(source=source)
+diff --git a/toydb/sql/planner/optimizer.py b/toydb/sql/planner/optimizer.py
+index 3a2221c..6cdf6fb 100644
+--- a/toydb/sql/planner/optimizer.py
++++ b/toydb/sql/planner/optimizer.py
+@@ -372,7 +372,8 @@ class ShortCircuit(Optimizer):
+             # NB: does not short-circuit aggregation, since an aggregation over 0
+             # rows should produce a result.
+             case (
+-                Node.Filter(source=Node.Nothing())
++                Node.Distinct(source=Node.Nothing())
++                | Node.Filter(source=Node.Nothing())
+                 | Node.HashJoin(left=Node.Nothing())
+                 | Node.HashJoin(right=Node.Nothing())
+                 | Node.NestedLoopJoin(left=Node.Nothing())
+diff --git a/toydb/sql/planner/plan.py b/toydb/sql/planner/plan.py
+index ff45a53..b3b00c4 100644
+--- a/toydb/sql/planner/plan.py
++++ b/toydb/sql/planner/plan.py
+@@ -257,6 +257,7 @@ class Node(ABC):
+     """
+ 
+     Aggregate: ClassVar[type["NodeAggregate"]]
++    Distinct: ClassVar[type["Distinct"]]
+     Filter: ClassVar[type["Filter"]]
+     HashJoin: ClassVar[type["HashJoin"]]
+     IndexLookup: ClassVar[type["IndexLookup"]]
+@@ -302,8 +303,12 @@ class Node(ABC):
+                 return len(column_names)
+ 
+             # Simple nodes just pass through the source columns.
+-            case Filter(source=source) | Limit(source=source) | Offset(source=source) | Order(
+-                source=source
++            case (
++                Distinct(source=source)
++                | Filter(source=source)
++                | Limit(source=source)
++                | Offset(source=source)
++                | Order(source=source)
+             ):
+                 return source.columns()
+ 
+@@ -364,8 +369,12 @@ class Node(ABC):
+                 return right.column_label(index - left.columns())
+ 
+             # Simple nodes just dispatch to the source.
+-            case Filter(source=source) | Limit(source=source) | Offset(source=source) | Order(
+-                source=source
++            case (
++                Distinct(source=source)
++                | Filter(source=source)
++                | Limit(source=source)
++                | Offset(source=source)
++                | Order(source=source)
+             ):
+                 return source.column_label(index)
+ 
+@@ -393,6 +402,7 @@ class Node(ABC):
+         match node:
+             case (
+                 NodeAggregate(source=source)
++                | Distinct(source=source)
+                 | Filter(source=source)
+                 | Limit(source=source)
+                 | Offset(source=source)
+@@ -436,6 +446,7 @@ class Node(ABC):
+ 
+             case (
+                 NodeAggregate()
++                | Distinct()
+                 | HashJoin()
+                 | IndexLookup()
+                 | KeyLookup()
+@@ -487,6 +498,10 @@ class Node(ABC):
+                 f += f"Aggregate: {formatted}"
+                 f += source.format(prefix, False, True)
+ 
++            case Distinct(source):
++                f += "Distinct"
++                f += source.format(prefix, False, True)
++
+             case Filter(source, predicate):
+                 f += f"Filter: {predicate.display(source)}"
+                 f += source.format(prefix, False, True)
+@@ -681,6 +696,9 @@ class Node(ABC):
+                 serde.Option(serde.String).serialize(alias, serializer)
+                 serde.Vec(serde.String).serialize(column_names, serializer)
+                 source.serialize(serializer)
++            case Distinct(source):
++                serializer.serialize_struct_variant(15)
++                source.serialize(serializer)
+             case _:
+                 panic(f"unknown node {self!r}")
+ 
+@@ -770,8 +788,10 @@ class Node(ABC):
+                     column_names=serde.Vec(serde.String).deserialize(deserializer),
+                     source=Node.deserialize(deserializer),
+                 )
++            case 15:
++                return Distinct(source=Node.deserialize(deserializer))
+             case index:
+-                raise deserializer.invalid_variant(index, 15)
++                raise deserializer.invalid_variant(index, 16)
+ 
+ 
+ @dataclass(frozen=True)
+@@ -786,6 +806,14 @@ class NodeAggregate(Node):
+     aggregates: list["Aggregate"]
+ 
+ 
++@dataclass(frozen=True)
++class Distinct(Node):
++    """Removes duplicate rows: emits each source row unless an earlier source
++    row had the same values (NULLs and NaNs are equal, as for GROUP BY)."""
++
++    source: Node
++
++
+ @dataclass(frozen=True)
+ class Filter(Node):
+     """Filters source rows, by discarding rows for which the predicate
+@@ -928,6 +956,7 @@ class View(Node):
+ 
+ 
+ Node.Aggregate = NodeAggregate
++Node.Distinct = Distinct
+ Node.Filter = Filter
+ Node.HashJoin = HashJoin
+ Node.IndexLookup = IndexLookup
+@@ -954,17 +983,21 @@ class Aggregate(ABC):
+     Sum: ClassVar[type["Sum"]]
+ 
+     def format(self, node: Node) -> str:
++        return f"{self.name()}({'distinct ' if self.distinct else ''}{self.expr().display(node)})"
++
++    def name(self) -> str:
++        """Returns the aggregate function name."""
+         match self:
+-            case Average(expr):
+-                return f"avg({expr.display(node)})"
+-            case Count(expr):
+-                return f"count({expr.display(node)})"
+-            case Max(expr):
+-                return f"max({expr.display(node)})"
+-            case Min(expr):
+-                return f"min({expr.display(node)})"
+-            case Sum(expr):
+-                return f"sum({expr.display(node)})"
++            case Average():
++                return "avg"
++            case Count():
++                return "count"
++            case Max():
++                return "max"
++            case Min():
++                return "min"
++            case Sum():
++                return "sum"
+             case _:
+                 panic(f"unknown aggregate {self!r}")
+ 
+@@ -977,42 +1010,58 @@ class Aggregate(ABC):
+                 panic(f"unknown aggregate {self!r}")
+ 
+     def serialize(self, serializer: Serializer) -> None:
+-        """Serializes the aggregate, like `#[derive(Serialize)]`."""
+-        serializer.serialize_newtype_variant(_AGGREGATES.index(type(self)))
++        """Serializes the aggregate, like `#[derive(Serialize)]`. DISTINCT
++        aggregates are encoded as variants following the plain ones."""
++        index = _AGGREGATES.index(type(self))
++        if self.distinct:
++            index += len(_AGGREGATES)
++        serializer.serialize_newtype_variant(index)
+         self.expr().serialize(serializer)
+ 
+     @classmethod
+     def deserialize(cls, deserializer: Deserializer) -> "Aggregate":
+         """Deserializes an aggregate, like `#[derive(Deserialize)]`."""
+         index = deserializer.deserialize_enum()
+-        if index >= len(_AGGREGATES):
+-            raise deserializer.invalid_variant(index, len(_AGGREGATES))
+-        return _AGGREGATES[index](Expression.deserialize(deserializer))
++        if index >= 2 * len(_AGGREGATES):
++            raise deserializer.invalid_variant(index, 2 * len(_AGGREGATES))
++        distinct = index >= len(_AGGREGATES)
++        aggregate = _AGGREGATES[index % len(_AGGREGATES)]
++        return aggregate(Expression.deserialize(deserializer), distinct)
+ 
+ 
+ @dataclass(frozen=True)
+ class Average(Aggregate):
+     expression: Expression
++    distinct: bool = False
++    """If true, only distinct values are aggregated (e.g. COUNT(DISTINCT x))."""
+ 
+ 
+ @dataclass(frozen=True)
+ class Count(Aggregate):
+     expression: Expression
++    distinct: bool = False
++    """If true, only distinct values are aggregated (e.g. COUNT(DISTINCT x))."""
+ 
+ 
+ @dataclass(frozen=True)
+ class Max(Aggregate):
+     expression: Expression
++    distinct: bool = False
++    """If true, only distinct values are aggregated (e.g. COUNT(DISTINCT x))."""
+ 
+ 
+ @dataclass(frozen=True)
+ class Min(Aggregate):
+     expression: Expression
++    distinct: bool = False
++    """If true, only distinct values are aggregated (e.g. COUNT(DISTINCT x))."""
+ 
+ 
+ @dataclass(frozen=True)
+ class Sum(Aggregate):
+     expression: Expression
++    distinct: bool = False
++    """If true, only distinct values are aggregated (e.g. COUNT(DISTINCT x))."""
+ 
+ 
+ _AGGREGATES: tuple[type[Average | Count | Max | Min | Sum], ...] = (Average, Count, Max, Min, Sum)
+diff --git a/toydb/sql/planner/planner.py b/toydb/sql/planner/planner.py
+index 7b55fb2..37221b2 100644
+--- a/toydb/sql/planner/planner.py
++++ b/toydb/sql/planner/planner.py
+@@ -5,7 +5,7 @@ Mirrors `src/sql/planner/planner.rs`.
+ 
+ import math
+ from collections.abc import Callable
+-from dataclasses import dataclass, field, replace
++from dataclasses import dataclass, field, fields, replace
+ from typing import TYPE_CHECKING
+ 
+ from toydb.error import Error, errdata, errinput, panic
+@@ -47,10 +47,10 @@ class Planner:
+             case ast.Statement.Update(table, set, where):
+                 return self.build_update(table, set, where)
+             case ast.Statement.Select(
+-                select, from_, where, group_by, having, order_by, offset, limit
++                select, from_, where, group_by, having, order_by, offset, limit, distinct
+             ):
+                 return self.build_select(
+-                    select, from_, where, group_by, having, order_by, offset, limit
++                    select, from_, where, group_by, having, order_by, offset, limit, distinct
+                 )
+ 
+             # Transaction, explain, and the statements that aren't planned
+@@ -233,8 +233,17 @@ class Planner:
+         order_by: list[tuple[ast.Expression, ast.Direction]],
+         offset: ast.Expression | None,
+         limit: ast.Expression | None,
++        distinct: bool = False,
+     ) -> Plan:
+-        """Builds a SELECT plan."""
++        """Builds a SELECT plan. For SELECT DISTINCT, duplicate rows are
++        removed after the select list (and HAVING) is computed, before ORDER
++        BY, OFFSET and LIMIT."""
++        if distinct:
++            # A SELECT DISTINCT statement reports the errors of the statement
++            # without DISTINCT, so build that first (and discard it). Only then
++            # are the ORDER BY expressions checked against the select list.
++            self.build_select(select, from_, where, group_by, having, order_by, offset, limit)
++
+         scope = Scope()
+ 
+         # Build FROM clause.
+@@ -276,6 +285,17 @@ class Planner:
+         if group_by or aggregates:
+             node, scope = self.build_aggregate(node, group_by, aggregates, scope)
+ 
++        # For SELECT DISTINCT, check that the ORDER BY expressions only use
++        # the select list, and find the parts that stand for a select-list
++        # expression (see distinct_order_by()).
++        substitutions: dict[ast.Expression, int] = {}
++        if distinct and order_by:
++            if select != [(ast.Expression.All(), None)]:
++                result_scope = scope.project(select)
++            else:
++                result_scope = scope
++            substitutions = self.distinct_order_by(select, order_by, result_scope)
++
+         # Build SELECT clause. We can omit this for a trivial SELECT *.
+         if select != [(ast.Expression.All(), None)]:
+             # Prepare the post-projection scope.
+@@ -289,7 +309,9 @@ class Planner:
+                 aliases.append(Label.from_name(alias))
+ 
+             # Add hidden columns for HAVING and ORDER BY columns not in SELECT.
+-            hidden = self.build_select_hidden(having, order_by, scope, child_scope)
++            # With DISTINCT, ORDER BY only uses the select list.
++            hidden_order_by = order_by if not distinct else []
++            hidden = self.build_select_hidden(having, hidden_order_by, scope, child_scope)
+             aliases.extend(Label.None_() for _ in hidden)
+             expressions.extend(hidden)
+ 
+@@ -303,6 +325,17 @@ class Planner:
+             predicate = self.build_expression(having, scope)
+             node = Node.Filter(source=node, predicate=predicate)
+ 
++        # Build DISTINCT. Hidden (HAVING) columns are removed first, since
++        # only the select list decides what a duplicate is.
++        if distinct:
++            if (targets := scope.remap_hidden()) is not None:
++                node = Node.Remap(source=node, targets=targets)
++            node = Node.Distinct(source=node)
++            # ORDER BY parts that stand for a select-list expression are
++            # looked up like aggregate expressions, by AST expression.
++            for expr, index in substitutions.items():
++                scope.aggregates.setdefault(expr, index)
++
+         # Build ORDER BY clause.
+         if order_by:
+             key = [
+@@ -458,33 +491,94 @@ class Planner:
+         )
+         return node, child_scope
+ 
++    def distinct_order_by(
++        self,
++        select: list[tuple[ast.Expression, str | None]],
++        order_by: list[tuple[ast.Expression, ast.Direction]],
++        result_scope: "Scope",
++    ) -> dict[ast.Expression, int]:
++        """Checks that the ORDER BY expressions of a SELECT DISTINCT only use
++        the select list. An ORDER BY expression is allowed if it is:
++
++        1. identical to a select-list expression (regardless of aliases);
++        2. the name of a result column (in result_scope);
++        3. a constant;
++        4. an operator or non-aggregate function with allowed operands.
++
++        Errors if an expression isn't allowed. Returns the parts that only
++        rule 1 allows, mapped to the index of the identical select-list
++        expression: these stand for the value of that result column. All
++        other parts are built as usual."""
++        substitutions: dict[ast.Expression, int] = {}
++        select_exprs = [expr for expr, _ in select]
++
++        def result_column(expr: ast.Expression) -> bool:
++            if not isinstance(expr, ast.Expression.Column):
++                return False
++            try:
++                index = result_scope.lookup_column(expr.table, expr.column)
++            except Error:
++                return False
++            return index not in result_scope.hidden
++
++        def allowed(expr: ast.Expression) -> bool:
++            if allowed_by_structure(expr):
++                return True
++            if expr in select_exprs:
++                substitutions.setdefault(expr, select_exprs.index(expr))
++                return True
++            return False
++
++        def allowed_by_structure(expr: ast.Expression) -> bool:
++            match expr:
++                case ast.Expression.Column():
++                    return result_column(expr)
++                case ast.Expression.Literal() | ast.Expression.Parameter():
++                    return True
++                case ast.Expression.Function(_, args):
++                    if self.is_aggregate_function(expr):
++                        return False
++                    return all([allowed(arg) for arg in args])
++                case ast.Expression.Operator():
++                    return all([allowed(child) for child in operands(expr)])
++                case _:
++                    return False
++
++        for expr, _ in order_by:
++            if not allowed(expr):
++                raise errinput(
++                    "for SELECT DISTINCT, ORDER BY expressions must appear in select list"
++                )
++        return substitutions
++
+     @staticmethod
+     def build_aggregate_function(expr: ast.Expression, scope: "Scope") -> Aggregate:
+         """Builds an aggregate function from an AST expression."""
+         if not isinstance(expr, ast.Expression.Function):
+             panic("aggregate expression must be function")
+-        name, args = expr.name, expr.args
++        name, args, distinct = expr.name, expr.args, expr.distinct
+         if len(args) != 1:
+             raise errinput(f"{name} takes 1 argument")
+         if args[0].contains(Planner.is_aggregate_function):
+             raise errinput("aggregate functions can't be nested")
+         # Special-case COUNT(*) since expressions don't support tuples.
++        # COUNT(DISTINCT *) is not special-cased, and errors like any other *.
+         match (name, args[0]):
+-            case ("count", ast.Expression.All()):
++            case ("count", ast.Expression.All()) if not distinct:
+                 argument = Expression.Constant(Value.Boolean(True))
+             case (_, arg):
+                 argument = Planner.build_expression(arg, scope)
+         match name:
+             case "avg":
+-                return Aggregate.Average(argument)
++                return Aggregate.Average(argument, distinct)
+             case "count":
+-                return Aggregate.Count(argument)
++                return Aggregate.Count(argument, distinct)
+             case "min":
+-                return Aggregate.Min(argument)
++                return Aggregate.Min(argument, distinct)
+             case "max":
+-                return Aggregate.Max(argument)
++                return Aggregate.Max(argument, distinct)
+             case "sum":
+-                return Aggregate.Sum(argument)
++                return Aggregate.Sum(argument, distinct)
+             case _:
+                 raise errinput(f"unknown aggregate function {name}")
+ 
+@@ -604,7 +698,11 @@ class Planner:
+                         panic(f"unknown literal {literal!r}")
+             case ast.Expression.Column(table, name):
+                 return Expression.Column(scope.lookup_column(table, name))
+-            case ast.Expression.Function(name, args):
++            case ast.Expression.Function(name, args, distinct):
++                # NB: aggregate functions where aggregates aren't allowed
++                # report an unknown function, also with DISTINCT.
++                if distinct and not Planner.is_aggregate_function(expr):
++                    raise errinput(f"DISTINCT specified, but {name} is not an aggregate function")
+                 match (name, len(args)):
+                     # NB: aggregate functions are processed above.
+                     case ("sqrt", 1):
+@@ -686,6 +784,18 @@ class Planner:
+         return Planner.build_expression(expr, Scope()).evaluate(None)
+ 
+ 
++def operands(expr: ast.Expression) -> list[ast.Expression]:
++    """Returns the operands of an operator expression."""
++    match expr:
++        case ast.Expression.Operator(op):
++            match op:
++                case ast.Operator.Is(inner, _) | ast.Operator.IsNot(inner, _):
++                    return [inner]
++                case _:
++                    return [getattr(op, f.name) for f in fields(op)]
++    return []
++
++
+ @dataclass
+ class Scope:
+     """A scope maps column/table names to input column indexes, for lookups
+diff --git a/tests/e2e/scripts/task/distinct_cluster b/tests/e2e/scripts/task/distinct_cluster
+new file mode 100644
+index 0000000..b5fb003
+--- /dev/null
++++ b/tests/e2e/scripts/task/distinct_cluster
+@@ -0,0 +1,51 @@
++# SELECT DISTINCT and DISTINCT aggregates against a cluster.
++
++cluster nodes=3
++---
++ok
++
++c1:> CREATE TABLE t (id INT PRIMARY KEY, g STRING, v INT)
++c1:> INSERT INTO t VALUES (1, 'x', 1), (2, 'X', 2), (3, 'x', 1), (4, NULL, NULL), (5, 'y', 5), (6, NULL, NULL)
++---
++ok
++
++c2:[header]> SELECT DISTINCT g, v FROM t
++c2:> SELECT DISTINCT g FROM t ORDER BY g DESC LIMIT 2
++c3:[header]> SELECT g, COUNT(DISTINCT v), SUM(DISTINCT v), COUNT(v) FROM t GROUP BY g
++c3:> EXPLAIN SELECT DISTINCT g, v FROM t WHERE id > 1 ORDER BY g DESC LIMIT 2
++c3:> EXPLAIN SELECT COUNT(DISTINCT g), COUNT(g) FROM t
++c1:[json]> EXPLAIN SELECT DISTINCT COUNT(DISTINCT v) FROM t
++c1:!> SELECT DISTINCT g FROM t ORDER BY v
++c1:!> SELECT SQRT(DISTINCT id) FROM t
++c2:> CREATE TABLE "distinct" (id INT PRIMARY KEY, "distinct" STRING)
++c2:> INSERT INTO "distinct" VALUES (1, 'a'), (2, 'a')
++c3:> SELECT DISTINCT "distinct" FROM "distinct"
++c3:table distinct
++---
++c2: t.g, t.v
++c2: 'x', 1
++c2: 'X', 2
++c2: NULL, NULL
++c2: 'y', 5
++c2: 'y'
++c2: 'x'
++c3: t.g, , , 
++c3: NULL, 0, NULL, 0
++c3: 'X', 1, 2, 1
++c3: 'x', 1, 1, 2
++c3: 'y', 1, 5, 1
++c3: Limit: 2
++c3: └─ Order: t.g desc
++c3:    └─ Distinct
++c3:       └─ Projection: t.g, t.v
++c3:          └─ Scan: t (t.id > 1)
++c3: Aggregate: count(distinct t.g), count(t.g)
++c3: └─ Scan: t
++c1: {"result":"explain","plan":{"statement":"select","root":{"node":"distinct","source":{"node":"aggregate","group_by":[],"aggregates":[{"op":"count(distinct _)","args":[{"column":2,"label":"t.v"}]}],"source":{"node":"scan","table":"t","alias":null,"filter":null}}}}}
++c1: Error: invalid input: for SELECT DISTINCT, ORDER BY expressions must appear in select list
++c1: Error: invalid input: DISTINCT specified, but sqrt is not an aggregate function
++c3: 'a'
++c3: CREATE TABLE "distinct" (
++c3:   id INTEGER PRIMARY KEY,
++c3:   "distinct" STRING DEFAULT NULL
++c3: )
+diff --git a/tests/sql/testscripts/task/distinct_edge b/tests/sql/testscripts/task/distinct_edge
+new file mode 100644
+index 0000000..3d18223
+--- /dev/null
++++ b/tests/sql/testscripts/task/distinct_edge
+@@ -0,0 +1,43 @@
++# SELECT DISTINCT edge cases.
++
++> CREATE TABLE t (id INT PRIMARY KEY, g STRING, v INT)
++> INSERT INTO t VALUES (1, 'x', 1), (2, 'X', 2), (3, 'x', 1), (4, NULL, NULL)
++---
++ok
++
++> SELECT DISTINCT g FROM t GROUP BY g HAVING COUNT(*) > 1 ORDER BY g
++> SELECT DISTINCT v * 10 AS id FROM t ORDER BY id + 0 DESC
++> SELECT DISTINCT g, v FROM t ORDER BY t.g, v
++> SELECT DISTINCT * FROM t AS a JOIN t AS b ON a.id = b.id ORDER BY b.v
++> SELECT DISTINCT COUNT(DISTINCT v) FROM t ORDER BY COUNT(DISTINCT v)
++!> SELECT DISTINCT COUNT(DISTINCT v) FROM t ORDER BY COUNT(v)
++> SELECT DISTINCT g FROM t ORDER BY g IS NULL, g
++> SELECT DISTINCT g, v FROM t GROUP BY g, v HAVING g = 'x' ORDER BY v
++> SELECT DISTINCT g AS a, g AS b FROM t ORDER BY a, b
++> SELECT DISTINCT v FROM t ORDER BY v LIMIT 1 OFFSET 1
++!> SELECT DISTINCT g FROM t LIMIT -1
++!> SELECT DISTINCT g FROM t ORDER BY v LIMIT -1
++---
++'x'
++20
++10
++NULL
++NULL, NULL
++'X', 2
++'x', 1
++4, NULL, NULL, 4, NULL, NULL
++1, 'x', 1, 1, 'x', 1
++3, 'x', 1, 3, 'x', 1
++2, 'X', 2, 2, 'X', 2
++2
++Error: invalid input: for SELECT DISTINCT, ORDER BY expressions must appear in select list
++'X'
++'x'
++NULL
++'x', 1
++NULL, NULL
++'X', 'X'
++'x', 'x'
++1
++Error: invalid input: invalid limit -1
++Error: invalid input: invalid limit -1
+diff --git a/tests/sql/testscripts/task/distinct_ext b/tests/sql/testscripts/task/distinct_ext
+new file mode 100644
+index 0000000..edbe02f
+--- /dev/null
++++ b/tests/sql/testscripts/task/distinct_ext
+@@ -0,0 +1,37 @@
++# DISTINCT with the other statement kinds.
++
++> CREATE TABLE t (id INT PRIMARY KEY, g STRING, v INT)
++> INSERT INTO t VALUES (1, 'x', 1), (2, 'X', 2), (3, 'x', 1), (4, NULL, NULL)
++---
++ok
++
++> DESCRIBE SELECT DISTINCT g, COUNT(DISTINCT v) AS n FROM t GROUP BY g
++> ESTIMATE SELECT DISTINCT g FROM t
++> LINT SELECT DISTINCT g FROM t
++> PREPARE p (INT) AS SELECT DISTINCT g FROM t WHERE id > $1 ORDER BY g
++> EXECUTE p (1)
++> SHOW PREPARED
++> SELECT COUNT(DISTINCT v) FROM t WHERE id > 0
++> SELECT COUNT(DISTINCT v) FROM t WHERE id > 1
++> SHOW STATEMENTS
++---
++'t.g', 'STRING', TRUE
++'n', 'INTEGER', FALSE
++'Distinct', 10
++'└─ Projection: t.g', 1000
++'   └─ Scan: t', 1000
++NULL
++'X'
++'x'
++'p', 'INTEGER', 'SELECT DISTINCT g FROM t WHERE id > $1 ORDER BY g', 1, 1
++2
++2
++'CREATE TABLE t (id INTEGER PRIMARY KEY, g STRING, v INTEGER)', 1, 0, 0
++'INSERT INTO t VALUES (?, ?, ?), (?, ?, ?), (?, ?, ?), (?, ?, ?)', 1, 0, 4
++'DESCRIBE SELECT DISTINCT g, count(DISTINCT v) AS n FROM t GROUP BY g', 1, 0, 2
++'ESTIMATE SELECT DISTINCT g FROM t', 1, 0, 3
++'LINT SELECT DISTINCT g FROM t', 1, 0, 0
++'PREPARE p (INTEGER) AS SELECT DISTINCT g FROM t WHERE id > $1 ORDER BY g', 1, 0, 0
++'EXECUTE p (?)', 1, 0, 3
++'SHOW PREPARED', 1, 0, 1
++'SELECT count(DISTINCT v) FROM t WHERE id > ?', 2, 0, 2
+diff --git a/tests/sql/testscripts/task/distinct_spec b/tests/sql/testscripts/task/distinct_spec
+new file mode 100644
+index 0000000..f2f44b3
+--- /dev/null
++++ b/tests/sql/testscripts/task/distinct_spec
+@@ -0,0 +1,373 @@
++# SELECT DISTINCT and DISTINCT aggregates: examples from the specification.
++
++> CREATE TABLE t (id INT PRIMARY KEY, g STRING, v INT)
++> INSERT INTO t VALUES (1, 'x', 1), (2, 'X', 2), (3, 'x', 1), (4, NULL, NULL), (5, 'y', 5), (6, NULL, NULL)
++> CREATE TABLE s (id INT PRIMARY KEY, cat STRING, sub STRING, qty INT)
++> INSERT INTO s VALUES (1, 'a', 'p', 3), (2, 'a', 'q', 3), (3, 'b', 'p', 5), (4, 'b', 'p', 2), (5, 'c', NULL, -3)
++> CREATE TABLE f (id INT PRIMARY KEY, x FLOAT)
++> INSERT INTO f VALUES (1, NAN), (2, NAN), (3, 1.5), (4, NULL), (5, 1.5), (6, NULL), (7, INFINITY)
++---
++ok
++
++[header]> SELECT DISTINCT g FROM t
++---
++t.g
++'x'
++'X'
++NULL
++'y'
++
++> select distinct g from t limit 2
++---
++'x'
++'X'
++
++> SELECT DISTINCT g FROM t WHERE id > 2
++---
++'x'
++NULL
++'y'
++
++> SELECT DISTINCT g FROM t ORDER BY 1
++> SELECT DISTINCT g FROM t ORDER BY g
++> SELECT DISTINCT g FROM t ORDER BY g DESC LIMIT 2 OFFSET 1
++> SELECT DISTINCT COUNT(*) FROM t GROUP BY g
++> SELECT DISTINCT (g), v FROM t
++> SELECT DISTINCT * FROM t
++> SELECT DISTINCT 1, 'a'
++> SELECT DISTINCT x FROM f
++> SELECT DISTINCT x FROM f ORDER BY x
++> SELECT COUNT(DISTINCT x), SUM(DISTINCT x), COUNT(x) FROM f WHERE x != INFINITY
++[header]> SELECT DISTINCT g AS name, v FROM t WHERE FALSE
++[header]> SELECT DISTINCT g, COUNT(DISTINCT v) FROM t GROUP BY g
++[header]> SELECT g, COUNT(DISTINCT v) AS n FROM t GROUP BY g
++---
++'x'
++'X'
++NULL
++'y'
++NULL
++'X'
++'x'
++'y'
++'x'
++'X'
++2
++1
++'x', 1
++'X', 2
++NULL, NULL
++'y', 5
++1, 'x', 1
++2, 'X', 2
++3, 'x', 1
++4, NULL, NULL
++5, 'y', 5
++6, NULL, NULL
++1, 'a'
++NaN
++1.5
++NULL
++inf
++NULL
++1.5
++inf
++NaN
++2, NaN, 4
++name, t.v
++t.g, 
++NULL, 0
++'X', 1
++'x', 1
++'y', 1
++t.g, n
++NULL, 0
++'X', 1
++'x', 1
++'y', 1
++
++# HAVING
++> SELECT DISTINCT COUNT(*) FROM s GROUP BY cat HAVING MAX(qty) > 1
++> SELECT DISTINCT COUNT(*) FROM s GROUP BY cat HAVING MAX(qty) > 4
++> SELECT DISTINCT COUNT(*) FROM s GROUP BY cat
++> SELECT cat, SUM(qty), SUM(DISTINCT qty) FROM s GROUP BY cat HAVING SUM(qty) != SUM(DISTINCT qty)
++---
++2
++2
++2
++1
++'a', 6, 3
++
++# ORDER BY rules.
++> SELECT DISTINCT cat FROM s ORDER BY cat DESC
++> SELECT DISTINCT cat FROM s ORDER BY s.cat
++> SELECT DISTINCT cat AS c FROM s ORDER BY cat
++> SELECT DISTINCT * FROM s AS x ORDER BY x.cat
++> SELECT DISTINCT qty AS q FROM s ORDER BY q * -1
++> SELECT DISTINCT qty % 2 FROM s ORDER BY qty % 2 DESC
++> SELECT DISTINCT qty + 1 AS x FROM s ORDER BY (qty + 1) * 2
++> SELECT DISTINCT * FROM s ORDER BY sub, id DESC
++> SELECT DISTINCT cat, COUNT(*) AS n FROM s GROUP BY cat ORDER BY COUNT(*), n, cat
++> SELECT DISTINCT cat, SUM(qty) * 2 FROM s GROUP BY cat ORDER BY SUM(qty) * 2
++> SELECT DISTINCT -qty AS qty FROM s ORDER BY -qty
++> SELECT -qty AS qty FROM s ORDER BY -qty
++> SELECT DISTINCT -qty AS x FROM s ORDER BY -qty
++> SELECT DISTINCT sqrt(qty * qty) AS r FROM s ORDER BY sqrt(r) DESC
++---
++'c'
++'b'
++'a'
++'a'
++'b'
++'c'
++'a'
++'b'
++'c'
++1, 'a', 'p', 3
++2, 'a', 'q', 3
++3, 'b', 'p', 5
++4, 'b', 'p', 2
++5, 'c', NULL, -3
++5
++3
++2
++-3
++1
++0
++-1
++-2
++3
++4
++6
++5, 'c', NULL, -3
++4, 'b', 'p', 2
++3, 'b', 'p', 5
++1, 'a', 'p', 3
++2, 'a', 'q', 3
++'c', 1
++'a', 2
++'b', 2
++'c', -6
++'a', 12
++'b', 14
++3
++-2
++-3
++-5
++3
++-2
++-3
++-3
++-5
++-5
++-3
++-2
++3
++5.0
++3.0
++2.0
++
++!> SELECT DISTINCT cat FROM s ORDER BY qty
++!> SELECT DISTINCT cat FROM s ORDER BY cat, qty + 1
++!> SELECT DISTINCT qty + 1 FROM s ORDER BY qty
++!> SELECT DISTINCT cat AS c FROM s ORDER BY sub
++!> SELECT DISTINCT cat AS c FROM s ORDER BY s.cat
++!> SELECT DISTINCT cat FROM s GROUP BY cat ORDER BY COUNT(*)
++!> SELECT DISTINCT COUNT(*) FROM s GROUP BY cat ORDER BY cat
++!> SELECT DISTINCT cat FROM s GROUP BY cat HAVING COUNT(*) > 1 ORDER BY COUNT(*)
++!> SELECT DISTINCT cat, SUM(qty) * 2 FROM s GROUP BY cat ORDER BY SUM(qty)
++!> SELECT DISTINCT cat FROM s ORDER BY nosuch
++!> SELECT DISTINCT cat FROM s ORDER BY x.cat
++!> SELECT DISTINCT cat FROM s GROUP BY cat ORDER BY qty
++> SELECT cat FROM s ORDER BY qty
++---
++Error: invalid input: for SELECT DISTINCT, ORDER BY expressions must appear in select list
++Error: invalid input: for SELECT DISTINCT, ORDER BY expressions must appear in select list
++Error: invalid input: for SELECT DISTINCT, ORDER BY expressions must appear in select list
++Error: invalid input: for SELECT DISTINCT, ORDER BY expressions must appear in select list
++Error: invalid input: for SELECT DISTINCT, ORDER BY expressions must appear in select list
++Error: invalid input: for SELECT DISTINCT, ORDER BY expressions must appear in select list
++Error: invalid input: for SELECT DISTINCT, ORDER BY expressions must appear in select list
++Error: invalid input: for SELECT DISTINCT, ORDER BY expressions must appear in select list
++Error: invalid input: for SELECT DISTINCT, ORDER BY expressions must appear in select list
++Error: invalid input: unknown column nosuch
++Error: invalid input: unknown table x
++Error: invalid input: column qty must be used in an aggregate or GROUP BY expression
++'c'
++'b'
++'a'
++'a'
++'b'
++
++# DISTINCT aggregates.
++> CREATE TABLE n (id INT PRIMARY KEY, n INT, s STRING)
++> INSERT INTO n VALUES (1, 4, 'b'), (2, 4, 'b'), (3, 2, NULL), (4, 7, NULL), (5, 2, NULL)
++> SELECT AVG(DISTINCT n), AVG(n), MIN(DISTINCT n), MAX(DISTINCT n), COUNT(DISTINCT n), sum(distinct n * 2) FROM n
++> SELECT SUM(DISTINCT 9223372036854775807) FROM n
++!> SELECT SUM(9223372036854775807) FROM n
++!> SELECT SUM(DISTINCT s) FROM n
++!> SELECT SUM(DISTINCT TRUE)
++!> SELECT COUNT(DISTINCT 10 / (n - 4)) FROM n
++> SELECT COUNT(DISTINCT 1)
++> SELECT COUNT( DISTINCT (n) ), COUNT(DISTINCT n % 2) * 10 + COUNT(DISTINCT s) FROM n
++> SELECT COUNT(DISTINCT n), MAX(DISTINCT s) FROM n WHERE FALSE
++> SELECT COUNT(n), COUNT(DISTINCT n), COUNT(*) FROM n
++> SELECT s, COUNT(DISTINCT n) FROM n GROUP BY s ORDER BY COUNT(DISTINCT n) DESC
++> SELECT s FROM n GROUP BY s HAVING COUNT(DISTINCT n) > 1
++---
++4, 3, 2, 7, 3, 26
++9223372036854775807
++Error: invalid input: integer overflow
++Error: invalid input: can't add 0 and 'b'
++Error: invalid input: can't add 0 and TRUE
++Error: invalid input: can't divide by zero
++1
++3, 21
++0, NULL
++5, 3, 5
++NULL, 2
++'b', 1
++NULL
++
++!> SELECT COUNT(DISTINCT) FROM t
++!> SELECT COUNT(DISTINCT g, id) FROM t
++!> SELECT COUNT(DISTINCT *) FROM t
++!> SELECT SQRT(DISTINCT id) FROM t
++!> SELECT foo(DISTINCT 1, 2)
++!> SELECT foo(DISTINCT 1) FROM nosuch
++!> SELECT id FROM t WHERE COUNT(DISTINCT g) > 1
++!> SELECT COUNT(*) FROM t GROUP BY MAX(DISTINCT id)
++!> SELECT MAX(DISTINCT COUNT(v)) FROM t
++!> SELECT SUM(COUNT(DISTINCT v)) FROM t
++!> SELECT g, COUNT(DISTINCT v) FROM t
++---
++Error: invalid input: expected expression atom, found )
++Error: invalid input: count takes 1 argument
++Error: invalid input: unsupported use of *
++Error: invalid input: DISTINCT specified, but sqrt is not an aggregate function
++Error: invalid input: DISTINCT specified, but foo is not an aggregate function
++Error: invalid input: table nosuch does not exist
++Error: invalid input: unknown function count with 1 arguments
++Error: invalid input: unknown function max with 1 arguments
++Error: invalid input: aggregate functions can't be nested
++Error: invalid input: aggregate functions can't be nested
++Error: invalid input: column g must be used in an aggregate or GROUP BY expression
++
++# Syntax errors and the reserved word.
++!> SELECT DISTINCT
++!> SELECT DISTINCT FROM t
++!> SELECT DISTINCT DISTINCT id FROM t
++!> SELECT id, DISTINCT g FROM t
++!> SELECT COUNT(DISTINCT DISTINCT g) FROM t
++!> SELECT COUNT(g DISTINCT) FROM t
++!> CREATE TABLE distinct (id INT PRIMARY KEY)
++!> SELECT g AS distinct FROM t
++> CREATE TABLE "distinct" (id INT PRIMARY KEY, "distinct" STRING)
++> INSERT INTO "distinct" VALUES (1, 'a'), (2, 'a')
++> SELECT DISTINCT "distinct" FROM "distinct"
++schema distinct
++---
++Error: invalid input: unexpected end of input
++Error: invalid input: expected expression atom, found FROM
++Error: invalid input: expected expression atom, found DISTINCT
++Error: invalid input: expected expression atom, found DISTINCT
++Error: invalid input: expected expression atom, found DISTINCT
++Error: invalid input: expected token ,, found DISTINCT
++Error: invalid input: expected identifier, got DISTINCT
++Error: invalid input: expected identifier, got DISTINCT
++'a'
++CREATE TABLE "distinct" (
++  id INTEGER PRIMARY KEY,
++  "distinct" STRING DEFAULT NULL
++)
++
++# Joins.
++> SELECT DISTINCT t.g, s.cat FROM t LEFT JOIN s ON t.v = s.qty
++> SELECT DISTINCT s.cat, t.g FROM t RIGHT JOIN s ON t.v = s.qty
++---
++'x', NULL
++'X', 'b'
++NULL, NULL
++'y', 'b'
++'a', NULL
++'b', 'y'
++'b', 'X'
++'c', NULL
++
++# Plans.
++[plan]> SELECT DISTINCT g, v FROM t WHERE id > 1 ORDER BY g DESC LIMIT 2
++[plan]> SELECT DISTINCT * FROM t
++[plan]> SELECT COUNT(DISTINCT g), COUNT(g) FROM t
++[plan]> SELECT DISTINCT g FROM t LIMIT 2 OFFSET 1
++[plan]> SELECT DISTINCT g, COUNT(*) AS n FROM t GROUP BY g HAVING n > 1 ORDER BY n
++[plan]> SELECT DISTINCT COUNT(*) FROM s GROUP BY cat HAVING MAX(qty) > 4
++[plan]> SELECT DISTINCT -qty AS x FROM s ORDER BY -qty
++---
++Limit: 2
++└─ Order: t.g desc
++   └─ Distinct
++      └─ Projection: t.g, t.v
++         └─ Scan: t (t.id > 1)
++'y', 5
++'x', 1
++Distinct
++└─ Scan: t
++1, 'x', 1
++2, 'X', 2
++3, 'x', 1
++4, NULL, NULL
++5, 'y', 5
++6, NULL, NULL
++Aggregate: count(distinct t.g), count(t.g)
++└─ Scan: t
++3, 4
++Limit: 2
++└─ Offset: 1
++   └─ Distinct
++      └─ Projection: t.g
++         └─ Scan: t
++'X'
++NULL
++Order: n asc
++└─ Distinct
++   └─ Filter: n > 1
++      └─ Projection: t.g, #1 as n
++         └─ Aggregate: t.g, count(TRUE)
++            └─ Scan: t
++NULL, 2
++'x', 2
++Distinct
++└─ Remap: #0 (dropped: #1)
++   └─ Filter: #1 > 4
++      └─ Projection: #1, #2
++         └─ Aggregate: s.cat, count(TRUE), max(s.qty)
++            └─ Scan: s
++2
++Order: x asc
++└─ Distinct
++   └─ Projection: -s.qty as x
++      └─ Scan: s
++-5
++-3
++-2
++3
++
++# FORMAT and views.
++> FORMAT SELECT DISTINCT g, count(distinct v) FROM t GROUP BY g
++> CREATE VIEW dv AS SELECT DISTINCT g FROM t
++> SELECT * FROM dv
++> SELECT COUNT(*) FROM dv
++> SELECT * FROM dv, dv AS d2 WHERE dv.g = 'x'
++---
++SELECT DISTINCT g, count(DISTINCT v)
++FROM t
++GROUP BY g
++'x'
++'X'
++NULL
++'y'
++4
++'x', 'x'
++'x', 'X'
++'x', NULL
++'x', 'y'

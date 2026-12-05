@@ -1,0 +1,1252 @@
+diff --git a/src/sql/engine/engine.rs b/src/sql/engine/engine.rs
+index 827a778..62a4770 100644
+--- a/src/sql/engine/engine.rs
++++ b/src/sql/engine/engine.rs
+@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
+ use crate::errinput;
+ use crate::error::Result;
+ use crate::sql::execution::Session;
+-use crate::sql::types::{Expression, Row, Rows, Table, Value};
++use crate::sql::types::{Expression, Row, Rows, Table, TableAlteration, Value};
+ use crate::storage::mvcc;
+ 
+ /// A SQL engine. This provides low-level CRUD (create, read, update, delete)
+@@ -58,12 +58,15 @@ pub trait Transaction: Catalog {
+ }
+ 
+ /// The catalog stores table schema information. It must be implemented for
+-/// Transaction, and is thus fully transactional. For simplicity, it only
+-/// supports creating and dropping tables -- there are no ALTER TABLE schema
+-/// changes, nor CREATE INDEX.
++/// Transaction, and is thus fully transactional. It supports creating and
++/// dropping tables, and adding, dropping, and renaming table columns. There is
++/// no CREATE INDEX.
+ pub trait Catalog {
+     /// Creates a new table. Errors if it already exists.
+     fn create_table(&self, table: Table) -> Result<()>;
++    /// Alters a table's columns. Errors if the table does not exist or the
++    /// alteration is invalid, in which case nothing is changed.
++    fn alter_table(&self, table: &str, alteration: TableAlteration) -> Result<()>;
+     /// Drops a table. Errors if it does not exist, unless if_exists is true.
+     /// Returns true if the table existed and was deleted.
+     fn drop_table(&self, table: &str, if_exists: bool) -> Result<bool>;
+diff --git a/src/sql/engine/local.rs b/src/sql/engine/local.rs
+index 2326167..6f60415 100644
+--- a/src/sql/engine/local.rs
++++ b/src/sql/engine/local.rs
+@@ -7,15 +7,15 @@ use serde::{Deserialize, Serialize};
+ 
+ use super::Catalog;
+ use crate::encoding::{self, Key as _, Value as _};
+-use crate::errinput;
++use crate::{errdata, errinput};
+ use crate::error::Result;
+-use crate::sql::types::{Expression, Row, Rows, Table, Value};
++use crate::sql::types::{Expression, Row, Rows, Table, TableAlteration, Value};
+ use crate::storage::{self, mvcc};
+ 
+ /// SQL engine keys, using the Keycode order-preserving encoding. For
+ /// simplicity, table and column names are used directly as identifiers, instead
+-/// of e.g. numeric IDs. It is not possible to change table/column names, so
+-/// this is fine, if somewhat inefficient.
++/// of e.g. numeric IDs. Renaming a column (ALTER TABLE) rewrites its index
++/// entries under the new name, which is fine, if somewhat inefficient.
+ ///
+ /// Uses Cow to allow encoding borrowed values but decoding owned values.
+ #[derive(Debug, Deserialize, Serialize)]
+@@ -157,6 +157,24 @@ impl<E: storage::Engine> Transaction<E> {
+         Ok(())
+     }
+ 
++    /// Returns all rows of a table, as (primary key, row) pairs.
++    fn scan_rows(&self, table: &Table) -> Result<Vec<(Value, Row)>> {
++        self.txn
++            .scan_prefix(&KeyPrefix::Row((&table.name).into()).encode())
++            .map(|result| {
++                let (_, value) = result?;
++                let row = Row::decode(&value)?;
++                Ok((row[table.primary_key].clone(), row))
++            })
++            .collect()
++    }
++
++    /// Returns all raw secondary index entries of a column, as (key, value)
++    /// pairs.
++    fn scan_index(&self, table: &str, column: &str) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
++        self.txn.scan_prefix(&KeyPrefix::Index(table.into(), column.into()).encode()).collect()
++    }
++
+     /// Returns all tables referencing a table, as (table, column index) pairs.
+     /// This includes any references from the table itself.
+     fn table_references(&self, table: &str) -> Result<Vec<(Table, Vec<usize>)>> {
+@@ -346,6 +364,114 @@ impl<E: storage::Engine> Catalog for Transaction<E> {
+         self.txn.set(&Key::Table((&table.name).into()).encode(), table.encode())
+     }
+ 
++    fn alter_table(&self, table: &str, alteration: TableAlteration) -> Result<()> {
++        let old = self.must_get_table(table)?;
++        let name = old.name.clone();
++        let position = |column: &str| old.columns.iter().position(|c| c.name == column);
++        let unknown_column = |column: &str| errinput!("unknown column {column} in table {name}");
++
++        // Validate the alteration and build the new schema. All checks happen
++        // before any write, such that a failed alteration changes nothing.
++        match alteration {
++            TableAlteration::AddColumn(column) => {
++                let cname = column.name.clone();
++                if position(&cname).is_some() {
++                    return errinput!("column {cname} already exists in table {name}");
++                }
++                let mut new = old.clone();
++                new.columns.push(column.clone());
++                new.validate(self)?;
++
++                // Validate the value that existing rows will get.
++                let rows = self.scan_rows(&old)?;
++                let default = column.default.clone().unwrap_or(Value::Null);
++                if !rows.is_empty() {
++                    if column.default.is_none() {
++                        return errinput!(
++                            "non-empty table {name} requires a default value for NOT NULL column {cname}"
++                        );
++                    }
++                    if let Some(target) = &column.references
++                        && default != Value::Null
++                        && self.get_row(target, &default)?.is_none()
++                    {
++                        return errinput!("reference {default} not in table {target}");
++                    }
++                    if column.unique && !default.is_undefined() && rows.len() >= 2 {
++                        return errinput!("value {default} already in unique column {cname}");
++                    }
++                }
++
++                // Write the new schema, rows, and index entries.
++                self.txn.set(&Key::Table((&name).into()).encode(), new.encode())?;
++                let mut ids = BTreeSet::new();
++                for (id, mut row) in rows {
++                    row.push(default.clone());
++                    self.txn.set(&Key::Row((&name).into(), (&id).into()).encode(), row.encode())?;
++                    ids.insert(id);
++                }
++                if column.index && !ids.is_empty() {
++                    self.set_index(&name, &cname, &default, ids)?;
++                }
++            }
++
++            TableAlteration::DropColumn(cname) => {
++                let Some(index) = position(&cname) else {
++                    return unknown_column(&cname);
++                };
++                if index == old.primary_key {
++                    return errinput!("can't drop primary key column {cname} of table {name}");
++                }
++                let mut new = old.clone();
++                let column = new.columns.remove(index);
++                if index < new.primary_key {
++                    new.primary_key -= 1;
++                }
++
++                // Write the new schema, rows, and remove index entries.
++                let rows = self.scan_rows(&old)?;
++                self.txn.set(&Key::Table((&name).into()).encode(), new.encode())?;
++                for (id, mut row) in rows {
++                    row.remove(index);
++                    self.txn.set(&Key::Row((&name).into(), (&id).into()).encode(), row.encode())?;
++                }
++                if column.index {
++                    for (key, _) in self.scan_index(&name, &cname)? {
++                        self.txn.delete(&key)?;
++                    }
++                }
++            }
++
++            TableAlteration::RenameColumn { from, to } => {
++                let Some(index) = position(&from) else {
++                    return unknown_column(&from);
++                };
++                if position(&to).is_some() {
++                    return errinput!("column {to} already exists in table {name}");
++                }
++                if to.is_empty() {
++                    return errinput!("column name can't be empty");
++                }
++                let mut new = old.clone();
++                new.columns[index].name = to.clone();
++
++                // Write the new schema, and move index entries.
++                let entries =
++                    if old.columns[index].index { self.scan_index(&name, &from)? } else { vec![] };
++                self.txn.set(&Key::Table((&name).into()).encode(), new.encode())?;
++                for (key, value) in entries {
++                    let Key::Index(_, _, v) = Key::decode(&key)? else {
++                        return errdata!("invalid index key {key:?}");
++                    };
++                    let newkey = Key::Index((&name).into(), (&to).into(), v).encode();
++                    self.txn.delete(&key)?;
++                    self.txn.set(&newkey, value)?;
++                }
++            }
++        }
++        Ok(())
++    }
++
+     fn drop_table(&self, table: &str, if_exists: bool) -> Result<bool> {
+         let Some(table) = self.get_table(table)? else {
+             if if_exists {
+diff --git a/src/sql/execution/executor.rs b/src/sql/execution/executor.rs
+index 911f9b1..5884caa 100644
+--- a/src/sql/execution/executor.rs
++++ b/src/sql/execution/executor.rs
+@@ -64,6 +64,12 @@ impl<'a, T: Transaction> Executor<'a, T> {
+                 ExecutionResult::CreateTable { name }
+             }
+ 
++            // ALTER TABLE
++            Plan::AlterTable { name, alteration } => {
++                self.txn.alter_table(&name, alteration)?;
++                ExecutionResult::AlterTable { name }
++            }
++
+             // DROP TABLE
+             Plan::DropTable { name, if_exists } => {
+                 let existed = self.txn.drop_table(&name, if_exists)?;
+@@ -331,6 +337,7 @@ impl<'a, T: Transaction> Executor<'a, T> {
+ /// A plan execution result.
+ pub enum ExecutionResult {
+     CreateTable { name: String },
++    AlterTable { name: String },
+     DropTable { name: String, existed: bool },
+     Delete { count: u64 },
+     Insert { count: u64 },
+diff --git a/src/sql/execution/session.rs b/src/sql/execution/session.rs
+index 2a78a0e..1b040bc 100644
+--- a/src/sql/execution/session.rs
++++ b/src/sql/execution/session.rs
+@@ -130,6 +130,7 @@ pub enum StatementResult {
+     Rollback { version: mvcc::Version },
+     Explain(Plan),
+     CreateTable { name: String },
++    AlterTable { name: String },
+     DropTable { name: String, existed: bool },
+     Delete { count: u64 },
+     Insert { count: u64 },
+@@ -147,6 +148,7 @@ impl TryFrom<ExecutionResult> for StatementResult {
+     fn try_from(result: ExecutionResult) -> Result<Self> {
+         Ok(match result {
+             ExecutionResult::CreateTable { name } => Self::CreateTable { name },
++            ExecutionResult::AlterTable { name } => Self::AlterTable { name },
+             ExecutionResult::DropTable { name, existed } => Self::DropTable { name, existed },
+             ExecutionResult::Delete { count } => Self::Delete { count },
+             ExecutionResult::Insert { count } => Self::Insert { count },
+diff --git a/src/sql/parser/ast.rs b/src/sql/parser/ast.rs
+index f1241f0..31815ed 100644
+--- a/src/sql/parser/ast.rs
++++ b/src/sql/parser/ast.rs
+@@ -37,6 +37,13 @@ pub enum Statement {
+         /// IF EXISTS: if true, don't error if the table doesn't exist.
+         if_exists: bool,
+     },
++    /// ALTER TABLE: changes the columns of an existing table.
++    AlterTable {
++        /// The table name.
++        name: String,
++        /// The action to perform.
++        action: AlterTableAction,
++    },
+     /// DELETE: deletes rows from a table.
+     Delete {
+         /// The table to delete from.
+@@ -103,6 +110,17 @@ pub enum From {
+     },
+ }
+ 
++/// An ALTER TABLE action.
++#[derive(Debug)]
++pub enum AlterTableAction {
++    /// ADD [COLUMN]: adds a column.
++    AddColumn(Column),
++    /// DROP [COLUMN]: drops a column.
++    DropColumn(String),
++    /// RENAME [COLUMN] ... TO ...: renames a column.
++    RenameColumn { from: String, to: String },
++}
++
+ /// A CREATE TABLE column definition.
+ #[derive(Debug)]
+ pub struct Column {
+diff --git a/src/sql/parser/lexer.rs b/src/sql/parser/lexer.rs
+index e492727..a3208d5 100644
+--- a/src/sql/parser/lexer.rs
++++ b/src/sql/parser/lexer.rs
+@@ -86,6 +86,8 @@ impl From<Keyword> for Token {
+ /// Reserved SQL keywords.
+ #[derive(Clone, Copy, Debug, PartialEq)]
+ pub enum Keyword {
++    Add,
++    Alter,
+     And,
+     As,
+     Asc,
+@@ -93,6 +95,7 @@ pub enum Keyword {
+     Bool,
+     Boolean,
+     By,
++    Column,
+     Commit,
+     Create,
+     Cross,
+@@ -135,6 +138,7 @@ pub enum Keyword {
+     Primary,
+     Read,
+     References,
++    Rename,
+     Right,
+     Rollback,
+     Select,
+@@ -144,6 +148,7 @@ pub enum Keyword {
+     Table,
+     Text,
+     Time,
++    To,
+     Transaction,
+     True,
+     Unique,
+@@ -163,6 +168,8 @@ impl TryFrom<&str> for Keyword {
+         // allocating a string to change the case. Assert this.
+         debug_assert!(value.chars().all(|c| !c.is_uppercase()), "keyword must be lowercase");
+         Ok(match value {
++            "add" => Self::Add,
++            "alter" => Self::Alter,
+             "as" => Self::As,
+             "asc" => Self::Asc,
+             "and" => Self::And,
+@@ -170,6 +177,7 @@ impl TryFrom<&str> for Keyword {
+             "bool" => Self::Bool,
+             "boolean" => Self::Boolean,
+             "by" => Self::By,
++            "column" => Self::Column,
+             "commit" => Self::Commit,
+             "create" => Self::Create,
+             "cross" => Self::Cross,
+@@ -212,6 +220,7 @@ impl TryFrom<&str> for Keyword {
+             "primary" => Self::Primary,
+             "read" => Self::Read,
+             "references" => Self::References,
++            "rename" => Self::Rename,
+             "right" => Self::Right,
+             "rollback" => Self::Rollback,
+             "select" => Self::Select,
+@@ -221,6 +230,7 @@ impl TryFrom<&str> for Keyword {
+             "table" => Self::Table,
+             "text" => Self::Text,
+             "time" => Self::Time,
++            "to" => Self::To,
+             "transaction" => Self::Transaction,
+             "true" => Self::True,
+             "unique" => Self::Unique,
+@@ -238,6 +248,8 @@ impl Display for Keyword {
+     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+         // Display keywords as uppercase.
+         f.write_str(match self {
++            Self::Add => "ADD",
++            Self::Alter => "ALTER",
+             Self::As => "AS",
+             Self::Asc => "ASC",
+             Self::And => "AND",
+@@ -245,6 +257,7 @@ impl Display for Keyword {
+             Self::Bool => "BOOL",
+             Self::Boolean => "BOOLEAN",
+             Self::By => "BY",
++            Self::Column => "COLUMN",
+             Self::Commit => "COMMIT",
+             Self::Create => "CREATE",
+             Self::Cross => "CROSS",
+@@ -287,6 +300,7 @@ impl Display for Keyword {
+             Self::Primary => "PRIMARY",
+             Self::Read => "READ",
+             Self::References => "REFERENCES",
++            Self::Rename => "RENAME",
+             Self::Right => "RIGHT",
+             Self::Rollback => "ROLLBACK",
+             Self::Select => "SELECT",
+@@ -296,6 +310,7 @@ impl Display for Keyword {
+             Self::Table => "TABLE",
+             Self::Text => "TEXT",
+             Self::Time => "TIME",
++            Self::To => "TO",
+             Self::Transaction => "TRANSACTION",
+             Self::True => "TRUE",
+             Self::Unique => "UNIQUE",
+diff --git a/src/sql/parser/parser.rs b/src/sql/parser/parser.rs
+index 4ed025b..f2bbcb6 100644
+--- a/src/sql/parser/parser.rs
++++ b/src/sql/parser/parser.rs
+@@ -117,6 +117,7 @@ impl Parser<'_> {
+             Token::Keyword(Keyword::Rollback) => self.parse_rollback(),
+             Token::Keyword(Keyword::Explain) => self.parse_explain(),
+ 
++            Token::Keyword(Keyword::Alter) => self.parse_alter_table(),
+             Token::Keyword(Keyword::Create) => self.parse_create_table(),
+             Token::Keyword(Keyword::Drop) => self.parse_drop_table(),
+ 
+@@ -243,6 +244,32 @@ impl Parser<'_> {
+         Ok(column)
+     }
+ 
++    /// Parses an ALTER TABLE statement.
++    fn parse_alter_table(&mut self) -> Result<ast::Statement> {
++        self.expect(Keyword::Alter.into())?;
++        self.expect(Keyword::Table.into())?;
++        let name = self.next_ident()?;
++        let action = match self.next()? {
++            Token::Keyword(Keyword::Add) => {
++                self.skip(Keyword::Column.into());
++                ast::AlterTableAction::AddColumn(self.parse_create_table_column()?)
++            }
++            Token::Keyword(Keyword::Drop) => {
++                self.skip(Keyword::Column.into());
++                ast::AlterTableAction::DropColumn(self.next_ident()?)
++            }
++            Token::Keyword(Keyword::Rename) => {
++                self.skip(Keyword::Column.into());
++                let from = self.next_ident()?;
++                self.expect(Keyword::To.into())?;
++                let to = self.next_ident()?;
++                ast::AlterTableAction::RenameColumn { from, to }
++            }
++            token => return errinput!("unexpected token {token}"),
++        };
++        Ok(ast::Statement::AlterTable { name, action })
++    }
++
+     /// Parses a DROP TABLE statement.
+     fn parse_drop_table(&mut self) -> Result<ast::Statement> {
+         self.expect(Token::Keyword(Keyword::Drop))?;
+diff --git a/src/sql/planner/plan.rs b/src/sql/planner/plan.rs
+index cc73f1f..83efde9 100644
+--- a/src/sql/planner/plan.rs
++++ b/src/sql/planner/plan.rs
+@@ -10,7 +10,7 @@ use crate::error::Result;
+ use crate::sql::engine::{Catalog, Transaction};
+ use crate::sql::execution::{ExecutionResult, Executor};
+ use crate::sql::parser::ast;
+-use crate::sql::types::{Expression, Label, Table, Value};
++use crate::sql::types::{Expression, Label, Table, TableAlteration, Value};
+ 
+ /// A statement execution plan.
+ ///
+@@ -50,6 +50,10 @@ pub enum Plan {
+     /// exist, unless if_exists is true.
+     DropTable { name: String, if_exists: bool },
+ 
++    /// An ALTER TABLE plan. Alters the columns of the given table. Errors if
++    /// the table does not exist or the alteration is invalid.
++    AlterTable { name: String, alteration: TableAlteration },
++
+     /// A DELETE plan. Deletes rows in table that match the rows from source.
+     /// primary_key specifies the primary key column index in the source rows.
+     Delete { table: String, primary_key: usize, source: Node },
+@@ -88,7 +92,7 @@ impl Plan {
+     pub fn optimize(self) -> Result<Self> {
+         let optimize = |node| OPTIMIZERS.iter().try_fold(node, |node, opt| opt.optimize(node));
+         Ok(match self {
+-            Self::CreateTable { .. } | Self::DropTable { .. } => self,
++            Self::CreateTable { .. } | Self::DropTable { .. } | Self::AlterTable { .. } => self,
+             Self::Delete { table, primary_key, source } => {
+                 Self::Delete { table, primary_key, source: optimize(source)? }
+             }
+@@ -435,6 +439,7 @@ impl Display for Plan {
+         match self {
+             Self::CreateTable { schema } => write!(f, "CreateTable: {}", schema.name),
+             Self::DropTable { name: table, .. } => write!(f, "DropTable: {table}"),
++            Self::AlterTable { name: table, .. } => write!(f, "AlterTable: {table}"),
+             Self::Delete { table, source, .. } => {
+                 write!(f, "Delete: {table}")?;
+                 source.format(f, "", false, true)
+diff --git a/src/sql/planner/planner.rs b/src/sql/planner/planner.rs
+index 7a1c6a8..eb972a2 100644
+--- a/src/sql/planner/planner.rs
++++ b/src/sql/planner/planner.rs
+@@ -7,7 +7,7 @@ use crate::errinput;
+ use crate::error::Result;
+ use crate::sql::engine::Catalog;
+ use crate::sql::parser::ast;
+-use crate::sql::types::{Column, Expression, Label, Table, Value};
++use crate::sql::types::{Column, Expression, Label, Table, TableAlteration, Value};
+ 
+ /// The planner builds an execution plan from a parsed Abstract Syntax Tree,
+ /// using the catalog for schema information.
+@@ -31,6 +31,7 @@ impl<'a, C: Catalog> Planner<'a, C> {
+         match statement {
+             CreateTable { name, columns } => self.build_create_table(name, columns),
+             DropTable { name, if_exists } => self.build_drop_table(name, if_exists),
++            AlterTable { name, action } => self.build_alter_table(name, action),
+ 
+             Delete { table, r#where } => self.build_delete(table, r#where),
+             Insert { table, columns, values } => self.build_insert(table, columns, values),
+@@ -55,28 +56,52 @@ impl<'a, C: Catalog> Planner<'a, C> {
+         if columns.iter().filter(|c| c.primary_key).count() > 1 {
+             return errinput!("multiple primary keys for table {name}");
+         }
+-        let columns = columns
+-            .into_iter()
+-            .map(|c| {
+-                let nullable = c.nullable.unwrap_or(!c.primary_key);
+-                Ok(Column {
+-                    name: c.name,
+-                    datatype: c.datatype,
+-                    nullable,
+-                    default: match c.default {
+-                        Some(expr) => Some(Self::build_constant_value(expr)?),
+-                        None if nullable => Some(Value::Null),
+-                        None => None,
+-                    },
+-                    unique: c.unique || c.primary_key,
+-                    index: (c.index || c.unique || c.references.is_some()) && !c.primary_key,
+-                    references: c.references,
+-                })
+-            })
+-            .collect::<Result<_>>()?;
++        let columns = columns.into_iter().map(Self::build_column).collect::<Result<_>>()?;
+         Ok(Plan::CreateTable { schema: Table { name, primary_key, columns } })
+     }
+ 
++    /// Builds a table column from a CREATE TABLE column definition, deriving
++    /// its nullability, default, uniqueness and index.
++    fn build_column(c: ast::Column) -> Result<Column> {
++        let nullable = c.nullable.unwrap_or(!c.primary_key);
++        Ok(Column {
++            name: c.name,
++            datatype: c.datatype,
++            nullable,
++            default: match c.default {
++                Some(expr) => Some(Self::build_constant_value(expr)?),
++                None if nullable => Some(Value::Null),
++                None => None,
++            },
++            unique: c.unique || c.primary_key,
++            index: (c.index || c.unique || c.references.is_some()) && !c.primary_key,
++            references: c.references,
++        })
++    }
++
++    /// Builds an ALTER TABLE plan. Most validation happens during execution
++    /// via Catalog.alter_table().
++    fn build_alter_table(&self, name: String, action: ast::AlterTableAction) -> Result<Plan> {
++        let table = self.catalog.must_get_table(&name)?;
++        let alteration = match action {
++            ast::AlterTableAction::AddColumn(column) => {
++                if column.primary_key {
++                    return errinput!(
++                        "can't add primary key column {} to table {}",
++                        column.name,
++                        table.name
++                    );
++                }
++                TableAlteration::AddColumn(Self::build_column(column)?)
++            }
++            ast::AlterTableAction::DropColumn(column) => TableAlteration::DropColumn(column),
++            ast::AlterTableAction::RenameColumn { from, to } => {
++                TableAlteration::RenameColumn { from, to }
++            }
++        };
++        Ok(Plan::AlterTable { name: table.name, alteration })
++    }
++
+     /// Builds a DROP TABLE plan.
+     fn build_drop_table(&self, name: String, if_exists: bool) -> Result<Plan> {
+         Ok(Plan::DropTable { name, if_exists })
+diff --git a/src/sql/testscripts/task/alter_table_effects b/src/sql/testscripts/task/alter_table_effects
+new file mode 100644
+index 0000000..e0f66c0
+--- /dev/null
++++ b/src/sql/testscripts/task/alter_table_effects
+@@ -0,0 +1,311 @@
++> CREATE TABLE dept (id INT PRIMARY KEY, name STRING)
++> INSERT INTO dept VALUES (1, 'eng'), (2, 'ops')
++> CREATE TABLE emp (id INT PRIMARY KEY, name STRING, salary INT)
++> INSERT INTO emp VALUES (10, 'a', 100), (20, 'b', 200), (30, 'c', 300)
++> ALTER TABLE emp ADD COLUMN dept_id INT DEFAULT 1 REFERENCES dept
++schema emp
++[header]> SELECT * FROM emp
++[plan]> SELECT * FROM emp WHERE dept_id = 1
++[plan]> SELECT * FROM emp WHERE id = 20
++!> DELETE FROM dept WHERE id = 1
++> DELETE FROM dept WHERE id = 2
++!> DROP TABLE dept
++!> ALTER TABLE emp ADD COLUMN d2 INT DEFAULT 9 REFERENCES dept
++!> ALTER TABLE emp ADD COLUMN u INT UNIQUE DEFAULT 7
++!> ALTER TABLE emp ADD COLUMN nn INT NOT NULL
++!> ALTER TABLE emp ADD COLUMN s INT DEFAULT 11 REFERENCES emp
++> ALTER TABLE emp ADD COLUMN s INT DEFAULT 20 REFERENCES emp
++> ALTER TABLE emp ADD COLUMN un INT UNIQUE
++> ALTER TABLE emp ADD COLUMN fl FLOAT UNIQUE DEFAULT NAN
++[plan]> SELECT id FROM emp WHERE un IS NULL
++> INSERT INTO emp VALUES (40, 'd', 400)
++!> INSERT INTO emp VALUES (50, 'e', 500, 1, 20, 4, NAN, 7)
++> INSERT INTO emp VALUES (50, 'e', 500, 1, 20, 4)
++!> INSERT INTO emp VALUES (60, 'e', 500, 1, 20, 4)
++[header]> SELECT * FROM emp
++---
++CREATE TABLE emp (
++  id INTEGER PRIMARY KEY,
++  name STRING DEFAULT NULL,
++  salary INTEGER DEFAULT NULL,
++  dept_id INTEGER DEFAULT 1 INDEX REFERENCES dept
++)
++emp.id, emp.name, emp.salary, emp.dept_id
++10, 'a', 100, 1
++20, 'b', 200, 1
++30, 'c', 300, 1
++IndexLookup: emp.dept_id (1)
++10, 'a', 100, 1
++20, 'b', 200, 1
++30, 'c', 300, 1
++KeyLookup: emp (20)
++20, 'b', 200, 1
++Error: invalid input: row referenced by emp.id=10
++Error: invalid input: table dept is referenced from emp.dept_id
++Error: invalid input: reference 9 not in table dept
++Error: invalid input: value 7 already in unique column u
++Error: invalid input: non-empty table emp requires a default value for NOT NULL column nn
++Error: invalid input: reference 11 not in table emp
++Projection: emp.id
++└─ IndexLookup: emp.un (NULL)
++10
++20
++30
++Error: invalid input: too many values for table emp
++Error: invalid input: value 4 already in unique column un
++emp.id, emp.name, emp.salary, emp.dept_id, emp.s, emp.un, emp.fl
++10, 'a', 100, 1, 20, NULL, NaN
++20, 'b', 200, 1, 20, NULL, NaN
++30, 'c', 300, 1, 20, NULL, NaN
++40, 'd', 400, 1, 20, NULL, NaN
++50, 'e', 500, 1, 20, 4, NaN
++
++# Rename
++> ALTER TABLE emp RENAME COLUMN salary TO pay
++!> SELECT salary FROM emp
++!> SELECT emp.salary FROM emp
++[header]> SELECT emp.pay FROM emp WHERE pay > 250
++> ALTER TABLE emp RENAME COLUMN dept_id TO dept
++!> DROP TABLE dept
++> ALTER TABLE emp RENAME id TO emp_no
++!> DELETE FROM dept
++> ALTER TABLE emp RENAME un TO title
++> UPDATE emp SET title = 9 WHERE emp_no = 10
++!> UPDATE emp SET title = 9 WHERE emp_no = 20
++[plan]> SELECT * FROM emp WHERE title = 9
++> ALTER TABLE emp ADD COLUMN un INT INDEX
++[plan]> SELECT emp_no FROM emp WHERE un IS NULL
++> ALTER TABLE dept RENAME id TO dept_no
++> INSERT INTO emp (emp_no, name, dept, s) VALUES (70, 'x', 1, 70)
++!> INSERT INTO emp (emp_no, name, dept, s) VALUES (80, 'x', 3, 70)
++schema
++---
++Error: invalid input: unknown column salary
++Error: invalid input: unknown column emp.salary
++emp.pay
++300
++400
++500
++Error: invalid input: table dept is referenced from emp.dept
++Error: invalid input: row referenced by emp.emp_no=10
++Error: invalid input: value 9 already in unique column title
++IndexLookup: emp.title (9)
++10, 'a', 100, 1, 20, 9, NaN
++Projection: emp.emp_no
++└─ IndexLookup: emp.un (NULL)
++10
++20
++30
++40
++50
++Error: invalid input: reference 3 not in table dept
++CREATE TABLE dept (
++  dept_no INTEGER PRIMARY KEY,
++  name STRING DEFAULT NULL
++)
++CREATE TABLE emp (
++  emp_no INTEGER PRIMARY KEY,
++  name STRING DEFAULT NULL,
++  pay INTEGER DEFAULT NULL,
++  dept INTEGER DEFAULT 1 INDEX REFERENCES dept,
++  s INTEGER DEFAULT 20 INDEX REFERENCES emp,
++  title INTEGER DEFAULT NULL UNIQUE INDEX,
++  fl FLOAT DEFAULT NaN UNIQUE INDEX,
++  un INTEGER DEFAULT NULL INDEX
++)
++
++# Drop
++> ALTER TABLE emp DROP COLUMN dept
++> DROP TABLE dept
++> ALTER TABLE emp DROP title
++> ALTER TABLE emp ADD title INT INDEX DEFAULT 5
++[plan]> SELECT emp_no, title FROM emp WHERE title = 5
++> ALTER TABLE emp DROP name
++> ALTER TABLE emp DROP COLUMN fl
++> INSERT INTO emp VALUES (90, 900)
++[header]> SELECT * FROM emp
++schema emp
++dump
++---
++Projection: emp.emp_no, emp.title
++└─ IndexLookup: emp.title (5)
++10, 5
++20, 5
++30, 5
++40, 5
++50, 5
++70, 5
++emp.emp_no, emp.pay, emp.s, emp.un, emp.title
++10, 100, 20, NULL, 5
++20, 200, 20, NULL, 5
++30, 300, 20, NULL, 5
++40, 400, 20, NULL, 5
++50, 500, 20, NULL, 5
++70, NULL, 70, NULL, 5
++90, 900, 20, NULL, 5
++CREATE TABLE emp (
++  emp_no INTEGER PRIMARY KEY,
++  pay INTEGER DEFAULT NULL,
++  s INTEGER DEFAULT 20 INDEX REFERENCES emp,
++  un INTEGER DEFAULT NULL INDEX,
++  title INTEGER DEFAULT 5 INDEX
++)
++mvcc:NextVersion → 39 ["\x00" → "\'"]
++mvcc:Version(sql:Table(dept), 1) → CREATE TABLE dept ( id INTEGER PRIMARY KEY, name STRING DEFAULT NULL ) ["\x04\x00\xffdept\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01" → "\x01\x1c\x04dept\x00\x02\x02id\x01\x00\x00\x01\x00\x00\x04name\x03\x01\x01\x00\x00\x00\x00"]
++mvcc:Version(sql:Table(dept), 29) → CREATE TABLE dept ( dept_no INTEGER PRIMARY KEY, name STRING DEFAULT NULL ) ["\x04\x00\xffdept\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1d" → "\x01!\x04dept\x00\x02\x07dept_no\x01\x00\x00\x01\x00\x00\x04name\x03\x01\x01\x00\x00\x00\x00"]
++mvcc:Version(sql:Table(dept), 33) → None ["\x04\x00\xffdept\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00!" → "\x00"]
++mvcc:Version(sql:Table(emp), 3) → CREATE TABLE emp ( id INTEGER PRIMARY KEY, name STRING DEFAULT NULL, salary INTEGER DEFAULT NULL ) ["\x04\x00\xffemp\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x03" → "\x01)\x03emp\x00\x03\x02id\x01\x00\x00\x01\x00\x00\x04name\x03\x01\x01\x00\x00\x00\x00\x06salary\x01\x01\x01\x00\x00\x00\x00"]
++mvcc:Version(sql:Table(emp), 5) → CREATE TABLE emp ( id INTEGER PRIMARY KEY, name STRING DEFAULT NULL, salary INTEGER DEFAULT NULL, dept_id INTEGER DEFAULT 1 INDEX REFERENCES dept ) ["\x04\x00\xffemp\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x05" → "\x01>\x03emp\x00\x04\x02id\x01\x00\x00\x01\x00\x00\x04name\x03\x01\x01\x00\x00\x00\x00\x06salary\x01\x01\x01\x00\x00\x00\x00\x07dept_id\x01\x01\x01\x02\x02\x00\x01\x01\x04dept"]
++mvcc:Version(sql:Table(emp), 13) → CREATE TABLE emp ( id INTEGER PRIMARY KEY, name STRING DEFAULT NULL, salary INTEGER DEFAULT NULL, dept_id INTEGER DEFAULT 1 INDEX REFERENCES dept, s INTEGER DEFAULT 20 INDEX REFERENCES emp ) ["\x04\x00\xffemp\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\r" → "\x01L\x03emp\x00\x05\x02id\x01\x00\x00\x01\x00\x00\x04name\x03\x01\x01\x00\x00\x00\x00\x06salary\x01\x01\x01\x00\x00\x00\x00\x07dept_id\x01\x01\x01\x02\x02\x00\x01\x01\x04dept\x01s\x01\x01\x01\x02(\x00\x01\x01\x03emp"]
++mvcc:Version(sql:Table(emp), 14) → CREATE TABLE emp ( id INTEGER PRIMARY KEY, name STRING DEFAULT NULL, salary INTEGER DEFAULT NULL, dept_id INTEGER DEFAULT 1 INDEX REFERENCES dept, s INTEGER DEFAULT 20 INDEX REFERENCES emp, un INTEGER DEFAULT NULL UNIQUE INDEX ) ["\x04\x00\xffemp\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x0e" → "\x01V\x03emp\x00\x06\x02id\x01\x00\x00\x01\x00\x00\x04name\x03\x01\x01\x00\x00\x00\x00\x06salary\x01\x01\x01\x00\x00\x00\x00\x07dept_id\x01\x01\x01\x02\x02\x00\x01\x01\x04dept\x01s\x01\x01\x01\x02(\x00\x01\x01\x03emp\x02un\x01\x01\x01\x00\x01\x01\x00"]
++mvcc:Version(sql:Table(emp), 15) → CREATE TABLE emp ( id INTEGER PRIMARY KEY, name STRING DEFAULT NULL, salary INTEGER DEFAULT NULL, dept_id INTEGER DEFAULT 1 INDEX REFERENCES dept, s INTEGER DEFAULT 20 INDEX REFERENCES emp, un INTEGER DEFAULT NULL UNIQUE INDEX, fl FLOAT DEFAULT NaN UNIQUE INDEX ) ["\x04\x00\xffemp\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x0f" → "\x01h\x03emp\x00\x07\x02id\x01\x00\x00\x01\x00\x00\x04name\x03\x01\x01\x00\x00\x00\x00\x06salary\x01\x01\x01\x00\x00\x00\x00\x07dept_id\x01\x01\x01\x02\x02\x00\x01\x01\x04dept\x01s\x01\x01\x01\x02(\x00\x01\x01\x03emp\x02un\x01\x01\x01\x00\x01\x01\x00\x02fl\x02\x01\x01\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x01\x01\x00"]
++mvcc:Version(sql:Table(emp), 20) → CREATE TABLE emp ( id INTEGER PRIMARY KEY, name STRING DEFAULT NULL, pay INTEGER DEFAULT NULL, dept_id INTEGER DEFAULT 1 INDEX REFERENCES dept, s INTEGER DEFAULT 20 INDEX REFERENCES emp, un INTEGER DEFAULT NULL UNIQUE INDEX, fl FLOAT DEFAULT NaN UNIQUE INDEX ) ["\x04\x00\xffemp\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x14" → "\x01e\x03emp\x00\x07\x02id\x01\x00\x00\x01\x00\x00\x04name\x03\x01\x01\x00\x00\x00\x00\x03pay\x01\x01\x01\x00\x00\x00\x00\x07dept_id\x01\x01\x01\x02\x02\x00\x01\x01\x04dept\x01s\x01\x01\x01\x02(\x00\x01\x01\x03emp\x02un\x01\x01\x01\x00\x01\x01\x00\x02fl\x02\x01\x01\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x01\x01\x00"]
++mvcc:Version(sql:Table(emp), 21) → CREATE TABLE emp ( id INTEGER PRIMARY KEY, name STRING DEFAULT NULL, pay INTEGER DEFAULT NULL, dept INTEGER DEFAULT 1 INDEX REFERENCES dept, s INTEGER DEFAULT 20 INDEX REFERENCES emp, un INTEGER DEFAULT NULL UNIQUE INDEX, fl FLOAT DEFAULT NaN UNIQUE INDEX ) ["\x04\x00\xffemp\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x15" → "\x01b\x03emp\x00\x07\x02id\x01\x00\x00\x01\x00\x00\x04name\x03\x01\x01\x00\x00\x00\x00\x03pay\x01\x01\x01\x00\x00\x00\x00\x04dept\x01\x01\x01\x02\x02\x00\x01\x01\x04dept\x01s\x01\x01\x01\x02(\x00\x01\x01\x03emp\x02un\x01\x01\x01\x00\x01\x01\x00\x02fl\x02\x01\x01\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x01\x01\x00"]
++mvcc:Version(sql:Table(emp), 23) → CREATE TABLE emp ( emp_no INTEGER PRIMARY KEY, name STRING DEFAULT NULL, pay INTEGER DEFAULT NULL, dept INTEGER DEFAULT 1 INDEX REFERENCES dept, s INTEGER DEFAULT 20 INDEX REFERENCES emp, un INTEGER DEFAULT NULL UNIQUE INDEX, fl FLOAT DEFAULT NaN UNIQUE INDEX ) ["\x04\x00\xffemp\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x17" → "\x01f\x03emp\x00\x07\x06emp_no\x01\x00\x00\x01\x00\x00\x04name\x03\x01\x01\x00\x00\x00\x00\x03pay\x01\x01\x01\x00\x00\x00\x00\x04dept\x01\x01\x01\x02\x02\x00\x01\x01\x04dept\x01s\x01\x01\x01\x02(\x00\x01\x01\x03emp\x02un\x01\x01\x01\x00\x01\x01\x00\x02fl\x02\x01\x01\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x01\x01\x00"]
++mvcc:Version(sql:Table(emp), 25) → CREATE TABLE emp ( emp_no INTEGER PRIMARY KEY, name STRING DEFAULT NULL, pay INTEGER DEFAULT NULL, dept INTEGER DEFAULT 1 INDEX REFERENCES dept, s INTEGER DEFAULT 20 INDEX REFERENCES emp, title INTEGER DEFAULT NULL UNIQUE INDEX, fl FLOAT DEFAULT NaN UNIQUE INDEX ) ["\x04\x00\xffemp\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x19" → "\x01i\x03emp\x00\x07\x06emp_no\x01\x00\x00\x01\x00\x00\x04name\x03\x01\x01\x00\x00\x00\x00\x03pay\x01\x01\x01\x00\x00\x00\x00\x04dept\x01\x01\x01\x02\x02\x00\x01\x01\x04dept\x01s\x01\x01\x01\x02(\x00\x01\x01\x03emp\x05title\x01\x01\x01\x00\x01\x01\x00\x02fl\x02\x01\x01\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x01\x01\x00"]
++mvcc:Version(sql:Table(emp), 28) → CREATE TABLE emp ( emp_no INTEGER PRIMARY KEY, name STRING DEFAULT NULL, pay INTEGER DEFAULT NULL, dept INTEGER DEFAULT 1 INDEX REFERENCES dept, s INTEGER DEFAULT 20 INDEX REFERENCES emp, title INTEGER DEFAULT NULL UNIQUE INDEX, fl FLOAT DEFAULT NaN UNIQUE INDEX, un INTEGER DEFAULT NULL INDEX ) ["\x04\x00\xffemp\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1c" → "\x01s\x03emp\x00\x08\x06emp_no\x01\x00\x00\x01\x00\x00\x04name\x03\x01\x01\x00\x00\x00\x00\x03pay\x01\x01\x01\x00\x00\x00\x00\x04dept\x01\x01\x01\x02\x02\x00\x01\x01\x04dept\x01s\x01\x01\x01\x02(\x00\x01\x01\x03emp\x05title\x01\x01\x01\x00\x01\x01\x00\x02fl\x02\x01\x01\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x01\x01\x00\x02un\x01\x01\x01\x00\x00\x01\x00"]
++mvcc:Version(sql:Table(emp), 32) → CREATE TABLE emp ( emp_no INTEGER PRIMARY KEY, name STRING DEFAULT NULL, pay INTEGER DEFAULT NULL, s INTEGER DEFAULT 20 INDEX REFERENCES emp, title INTEGER DEFAULT NULL UNIQUE INDEX, fl FLOAT DEFAULT NaN UNIQUE INDEX, un INTEGER DEFAULT NULL INDEX ) ["\x04\x00\xffemp\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00 " → "\x01a\x03emp\x00\x07\x06emp_no\x01\x00\x00\x01\x00\x00\x04name\x03\x01\x01\x00\x00\x00\x00\x03pay\x01\x01\x01\x00\x00\x00\x00\x01s\x01\x01\x01\x02(\x00\x01\x01\x03emp\x05title\x01\x01\x01\x00\x01\x01\x00\x02fl\x02\x01\x01\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x01\x01\x00\x02un\x01\x01\x01\x00\x00\x01\x00"]
++mvcc:Version(sql:Table(emp), 34) → CREATE TABLE emp ( emp_no INTEGER PRIMARY KEY, name STRING DEFAULT NULL, pay INTEGER DEFAULT NULL, s INTEGER DEFAULT 20 INDEX REFERENCES emp, fl FLOAT DEFAULT NaN UNIQUE INDEX, un INTEGER DEFAULT NULL INDEX ) ["\x04\x00\xffemp\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\"" → "\x01T\x03emp\x00\x06\x06emp_no\x01\x00\x00\x01\x00\x00\x04name\x03\x01\x01\x00\x00\x00\x00\x03pay\x01\x01\x01\x00\x00\x00\x00\x01s\x01\x01\x01\x02(\x00\x01\x01\x03emp\x02fl\x02\x01\x01\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x01\x01\x00\x02un\x01\x01\x01\x00\x00\x01\x00"]
++mvcc:Version(sql:Table(emp), 35) → CREATE TABLE emp ( emp_no INTEGER PRIMARY KEY, name STRING DEFAULT NULL, pay INTEGER DEFAULT NULL, s INTEGER DEFAULT 20 INDEX REFERENCES emp, fl FLOAT DEFAULT NaN UNIQUE INDEX, un INTEGER DEFAULT NULL INDEX, title INTEGER DEFAULT 5 INDEX ) ["\x04\x00\xffemp\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00#" → "\x01b\x03emp\x00\x07\x06emp_no\x01\x00\x00\x01\x00\x00\x04name\x03\x01\x01\x00\x00\x00\x00\x03pay\x01\x01\x01\x00\x00\x00\x00\x01s\x01\x01\x01\x02(\x00\x01\x01\x03emp\x02fl\x02\x01\x01\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x01\x01\x00\x02un\x01\x01\x01\x00\x00\x01\x00\x05title\x01\x01\x01\x02\n\x00\x01\x00"]
++mvcc:Version(sql:Table(emp), 36) → CREATE TABLE emp ( emp_no INTEGER PRIMARY KEY, pay INTEGER DEFAULT NULL, s INTEGER DEFAULT 20 INDEX REFERENCES emp, fl FLOAT DEFAULT NaN UNIQUE INDEX, un INTEGER DEFAULT NULL INDEX, title INTEGER DEFAULT 5 INDEX ) ["\x04\x00\xffemp\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00$" → "\x01V\x03emp\x00\x06\x06emp_no\x01\x00\x00\x01\x00\x00\x03pay\x01\x01\x01\x00\x00\x00\x00\x01s\x01\x01\x01\x02(\x00\x01\x01\x03emp\x02fl\x02\x01\x01\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x01\x01\x00\x02un\x01\x01\x01\x00\x00\x01\x00\x05title\x01\x01\x01\x02\n\x00\x01\x00"]
++mvcc:Version(sql:Table(emp), 37) → CREATE TABLE emp ( emp_no INTEGER PRIMARY KEY, pay INTEGER DEFAULT NULL, s INTEGER DEFAULT 20 INDEX REFERENCES emp, un INTEGER DEFAULT NULL INDEX, title INTEGER DEFAULT 5 INDEX ) ["\x04\x00\xffemp\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00%" → "\x01D\x03emp\x00\x05\x06emp_no\x01\x00\x00\x01\x00\x00\x03pay\x01\x01\x01\x00\x00\x00\x00\x01s\x01\x01\x01\x02(\x00\x01\x01\x03emp\x02un\x01\x01\x01\x00\x00\x01\x00\x05title\x01\x01\x01\x02\n\x00\x01\x00"]
++mvcc:Version(sql:Index(emp.dept, 1), 21) → 10,20,30,40,50 ["\x04\x01emp\x00\xff\x00\xffdept\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x15" → "\x01\x0b\x05\x02\x14\x02(\x02<\x02P\x02d"]
++mvcc:Version(sql:Index(emp.dept, 1), 30) → 10,20,30,40,50,70 ["\x04\x01emp\x00\xff\x00\xffdept\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1e" → "\x01\r\x06\x02\x14\x02(\x02<\x02P\x02d\x02\x8c"]
++mvcc:Version(sql:Index(emp.dept, 1), 32) → None ["\x04\x01emp\x00\xff\x00\xffdept\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00 " → "\x00"]
++mvcc:Version(sql:Index(emp.dept_id, 1), 5) → 10,20,30 ["\x04\x01emp\x00\xff\x00\xffdept_id\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x05" → "\x01\x07\x03\x02\x14\x02(\x02<"]
++mvcc:Version(sql:Index(emp.dept_id, 1), 16) → 10,20,30,40 ["\x04\x01emp\x00\xff\x00\xffdept_id\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x10" → "\x01\t\x04\x02\x14\x02(\x02<\x02P"]
++mvcc:Version(sql:Index(emp.dept_id, 1), 18) → 10,20,30,40,50 ["\x04\x01emp\x00\xff\x00\xffdept_id\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x12" → "\x01\x0b\x05\x02\x14\x02(\x02<\x02P\x02d"]
++mvcc:Version(sql:Index(emp.dept_id, 1), 21) → None ["\x04\x01emp\x00\xff\x00\xffdept_id\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x15" → "\x00"]
++mvcc:Version(sql:Index(emp.fl, NaN), 15) → 10,20,30 ["\x04\x01emp\x00\xff\x00\xfffl\x00\xff\x00\xff\x03\xff\xf8\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x0f" → "\x01\x07\x03\x02\x14\x02(\x02<"]
++mvcc:Version(sql:Index(emp.fl, NaN), 16) → 10,20,30,40 ["\x04\x01emp\x00\xff\x00\xfffl\x00\xff\x00\xff\x03\xff\xf8\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x10" → "\x01\t\x04\x02\x14\x02(\x02<\x02P"]
++mvcc:Version(sql:Index(emp.fl, NaN), 18) → 10,20,30,40,50 ["\x04\x01emp\x00\xff\x00\xfffl\x00\xff\x00\xff\x03\xff\xf8\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x12" → "\x01\x0b\x05\x02\x14\x02(\x02<\x02P\x02d"]
++mvcc:Version(sql:Index(emp.fl, NaN), 30) → 10,20,30,40,50,70 ["\x04\x01emp\x00\xff\x00\xfffl\x00\xff\x00\xff\x03\xff\xf8\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1e" → "\x01\r\x06\x02\x14\x02(\x02<\x02P\x02d\x02\x8c"]
++mvcc:Version(sql:Index(emp.fl, NaN), 37) → None ["\x04\x01emp\x00\xff\x00\xfffl\x00\xff\x00\xff\x03\xff\xf8\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00%" → "\x00"]
++mvcc:Version(sql:Index(emp.s, 20), 13) → 10,20,30 ["\x04\x01emp\x00\xff\x00\xffs\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00\r" → "\x01\x07\x03\x02\x14\x02(\x02<"]
++mvcc:Version(sql:Index(emp.s, 20), 16) → 10,20,30,40 ["\x04\x01emp\x00\xff\x00\xffs\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00\x10" → "\x01\t\x04\x02\x14\x02(\x02<\x02P"]
++mvcc:Version(sql:Index(emp.s, 20), 18) → 10,20,30,40,50 ["\x04\x01emp\x00\xff\x00\xffs\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00\x12" → "\x01\x0b\x05\x02\x14\x02(\x02<\x02P\x02d"]
++mvcc:Version(sql:Index(emp.s, 20), 38) → 10,20,30,40,50,90 ["\x04\x01emp\x00\xff\x00\xffs\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00&" → "\x01\r\x06\x02\x14\x02(\x02<\x02P\x02d\x02\xb4"]
++mvcc:Version(sql:Index(emp.s, 70), 30) → 70 ["\x04\x01emp\x00\xff\x00\xffs\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xffF\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1e" → "\x01\x03\x01\x02\x8c"]
++mvcc:Version(sql:Index(emp.title, NULL), 25) → 10,20,30,40 ["\x04\x01emp\x00\xff\x00\xfftitle\x00\xff\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x19" → "\x01\t\x04\x02\x14\x02(\x02<\x02P"]
++mvcc:Version(sql:Index(emp.title, NULL), 26) → 20,30,40 ["\x04\x01emp\x00\xff\x00\xfftitle\x00\xff\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1a" → "\x01\x07\x03\x02(\x02<\x02P"]
++mvcc:Version(sql:Index(emp.title, NULL), 30) → 20,30,40,70 ["\x04\x01emp\x00\xff\x00\xfftitle\x00\xff\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1e" → "\x01\t\x04\x02(\x02<\x02P\x02\x8c"]
++mvcc:Version(sql:Index(emp.title, NULL), 34) → None ["\x04\x01emp\x00\xff\x00\xfftitle\x00\xff\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\"" → "\x00"]
++mvcc:Version(sql:Index(emp.title, 4), 25) → 50 ["\x04\x01emp\x00\xff\x00\xfftitle\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x19" → "\x01\x03\x01\x02d"]
++mvcc:Version(sql:Index(emp.title, 4), 34) → None ["\x04\x01emp\x00\xff\x00\xfftitle\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\"" → "\x00"]
++mvcc:Version(sql:Index(emp.title, 5), 35) → 10,20,30,40,50,70 ["\x04\x01emp\x00\xff\x00\xfftitle\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x05\x00\x00\x00\x00\x00\x00\x00\x00\x00#" → "\x01\r\x06\x02\x14\x02(\x02<\x02P\x02d\x02\x8c"]
++mvcc:Version(sql:Index(emp.title, 5), 38) → 10,20,30,40,50,70,90 ["\x04\x01emp\x00\xff\x00\xfftitle\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x05\x00\x00\x00\x00\x00\x00\x00\x00\x00&" → "\x01\x0f\x07\x02\x14\x02(\x02<\x02P\x02d\x02\x8c\x02\xb4"]
++mvcc:Version(sql:Index(emp.title, 9), 26) → 10 ["\x04\x01emp\x00\xff\x00\xfftitle\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\t\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1a" → "\x01\x03\x01\x02\x14"]
++mvcc:Version(sql:Index(emp.title, 9), 34) → None ["\x04\x01emp\x00\xff\x00\xfftitle\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\t\x00\x00\x00\x00\x00\x00\x00\x00\x00\"" → "\x00"]
++mvcc:Version(sql:Index(emp.un, NULL), 14) → 10,20,30 ["\x04\x01emp\x00\xff\x00\xffun\x00\xff\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x0e" → "\x01\x07\x03\x02\x14\x02(\x02<"]
++mvcc:Version(sql:Index(emp.un, NULL), 16) → 10,20,30,40 ["\x04\x01emp\x00\xff\x00\xffun\x00\xff\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x10" → "\x01\t\x04\x02\x14\x02(\x02<\x02P"]
++mvcc:Version(sql:Index(emp.un, NULL), 25) → None ["\x04\x01emp\x00\xff\x00\xffun\x00\xff\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x19" → "\x00"]
++mvcc:Version(sql:Index(emp.un, NULL), 28) → 10,20,30,40,50 ["\x04\x01emp\x00\xff\x00\xffun\x00\xff\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1c" → "\x01\x0b\x05\x02\x14\x02(\x02<\x02P\x02d"]
++mvcc:Version(sql:Index(emp.un, NULL), 30) → 10,20,30,40,50,70 ["\x04\x01emp\x00\xff\x00\xffun\x00\xff\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1e" → "\x01\r\x06\x02\x14\x02(\x02<\x02P\x02d\x02\x8c"]
++mvcc:Version(sql:Index(emp.un, NULL), 38) → 10,20,30,40,50,70,90 ["\x04\x01emp\x00\xff\x00\xffun\x00\xff\x00\xff\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00&" → "\x01\x0f\x07\x02\x14\x02(\x02<\x02P\x02d\x02\x8c\x02\xb4"]
++mvcc:Version(sql:Index(emp.un, 4), 18) → 50 ["\x04\x01emp\x00\xff\x00\xffun\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x12" → "\x01\x03\x01\x02d"]
++mvcc:Version(sql:Index(emp.un, 4), 25) → None ["\x04\x01emp\x00\xff\x00\xffun\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x19" → "\x00"]
++mvcc:Version(sql:Row(dept, 1), 2) → 1,'eng' ["\x04\x02dept\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02" → "\x01\x08\x02\x02\x02\x04\x03eng"]
++mvcc:Version(sql:Row(dept, 1), 33) → None ["\x04\x02dept\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00!" → "\x00"]
++mvcc:Version(sql:Row(dept, 2), 2) → 2,'ops' ["\x04\x02dept\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02" → "\x01\x08\x02\x02\x04\x04\x03ops"]
++mvcc:Version(sql:Row(dept, 2), 7) → None ["\x04\x02dept\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x07" → "\x00"]
++mvcc:Version(sql:Row(emp, 10), 4) → 10,'a',100 ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\n\x00\x00\x00\x00\x00\x00\x00\x00\x00\x04" → "\x01\x08\x03\x02\x14\x04\x01a\x02\xc8"]
++mvcc:Version(sql:Row(emp, 10), 5) → 10,'a',100,1 ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\n\x00\x00\x00\x00\x00\x00\x00\x00\x00\x05" → "\x01\n\x04\x02\x14\x04\x01a\x02\xc8\x02\x02"]
++mvcc:Version(sql:Row(emp, 10), 13) → 10,'a',100,1,20 ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\n\x00\x00\x00\x00\x00\x00\x00\x00\x00\r" → "\x01\x0c\x05\x02\x14\x04\x01a\x02\xc8\x02\x02\x02("]
++mvcc:Version(sql:Row(emp, 10), 14) → 10,'a',100,1,20,NULL ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\n\x00\x00\x00\x00\x00\x00\x00\x00\x00\x0e" → "\x01\r\x06\x02\x14\x04\x01a\x02\xc8\x02\x02\x02(\x00"]
++mvcc:Version(sql:Row(emp, 10), 15) → 10,'a',100,1,20,NULL,NaN ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\n\x00\x00\x00\x00\x00\x00\x00\x00\x00\x0f" → "\x01\x16\x07\x02\x14\x04\x01a\x02\xc8\x02\x02\x02(\x00\x03\x00\x00\x00\x00\x00\x00\xf8\x7f"]
++mvcc:Version(sql:Row(emp, 10), 26) → 10,'a',100,1,20,9,NaN ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\n\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1a" → "\x01\x17\x07\x02\x14\x04\x01a\x02\xc8\x02\x02\x02(\x02\x12\x03\x00\x00\x00\x00\x00\x00\xf8\x7f"]
++mvcc:Version(sql:Row(emp, 10), 28) → 10,'a',100,1,20,9,NaN,NULL ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\n\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1c" → "\x01\x18\x08\x02\x14\x04\x01a\x02\xc8\x02\x02\x02(\x02\x12\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x00"]
++mvcc:Version(sql:Row(emp, 10), 32) → 10,'a',100,20,9,NaN,NULL ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\n\x00\x00\x00\x00\x00\x00\x00\x00\x00 " → "\x01\x16\x07\x02\x14\x04\x01a\x02\xc8\x02(\x02\x12\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x00"]
++mvcc:Version(sql:Row(emp, 10), 34) → 10,'a',100,20,NaN,NULL ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\n\x00\x00\x00\x00\x00\x00\x00\x00\x00\"" → "\x01\x14\x06\x02\x14\x04\x01a\x02\xc8\x02(\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x00"]
++mvcc:Version(sql:Row(emp, 10), 35) → 10,'a',100,20,NaN,NULL,5 ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\n\x00\x00\x00\x00\x00\x00\x00\x00\x00#" → "\x01\x16\x07\x02\x14\x04\x01a\x02\xc8\x02(\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x00\x02\n"]
++mvcc:Version(sql:Row(emp, 10), 36) → 10,100,20,NaN,NULL,5 ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\n\x00\x00\x00\x00\x00\x00\x00\x00\x00$" → "\x01\x13\x06\x02\x14\x02\xc8\x02(\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x00\x02\n"]
++mvcc:Version(sql:Row(emp, 10), 37) → 10,100,20,NULL,5 ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\n\x00\x00\x00\x00\x00\x00\x00\x00\x00%" → "\x01\n\x05\x02\x14\x02\xc8\x02(\x00\x02\n"]
++mvcc:Version(sql:Row(emp, 20), 4) → 20,'b',200 ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00\x04" → "\x01\n\x03\x02(\x04\x01b\x02\xfb\x90\x01"]
++mvcc:Version(sql:Row(emp, 20), 5) → 20,'b',200,1 ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00\x05" → "\x01\x0c\x04\x02(\x04\x01b\x02\xfb\x90\x01\x02\x02"]
++mvcc:Version(sql:Row(emp, 20), 13) → 20,'b',200,1,20 ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00\r" → "\x01\x0e\x05\x02(\x04\x01b\x02\xfb\x90\x01\x02\x02\x02("]
++mvcc:Version(sql:Row(emp, 20), 14) → 20,'b',200,1,20,NULL ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00\x0e" → "\x01\x0f\x06\x02(\x04\x01b\x02\xfb\x90\x01\x02\x02\x02(\x00"]
++mvcc:Version(sql:Row(emp, 20), 15) → 20,'b',200,1,20,NULL,NaN ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00\x0f" → "\x01\x18\x07\x02(\x04\x01b\x02\xfb\x90\x01\x02\x02\x02(\x00\x03\x00\x00\x00\x00\x00\x00\xf8\x7f"]
++mvcc:Version(sql:Row(emp, 20), 28) → 20,'b',200,1,20,NULL,NaN,NULL ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1c" → "\x01\x19\x08\x02(\x04\x01b\x02\xfb\x90\x01\x02\x02\x02(\x00\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x00"]
++mvcc:Version(sql:Row(emp, 20), 32) → 20,'b',200,20,NULL,NaN,NULL ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00 " → "\x01\x17\x07\x02(\x04\x01b\x02\xfb\x90\x01\x02(\x00\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x00"]
++mvcc:Version(sql:Row(emp, 20), 34) → 20,'b',200,20,NaN,NULL ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00\"" → "\x01\x16\x06\x02(\x04\x01b\x02\xfb\x90\x01\x02(\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x00"]
++mvcc:Version(sql:Row(emp, 20), 35) → 20,'b',200,20,NaN,NULL,5 ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00#" → "\x01\x18\x07\x02(\x04\x01b\x02\xfb\x90\x01\x02(\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x00\x02\n"]
++mvcc:Version(sql:Row(emp, 20), 36) → 20,200,20,NaN,NULL,5 ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00$" → "\x01\x15\x06\x02(\x02\xfb\x90\x01\x02(\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x00\x02\n"]
++mvcc:Version(sql:Row(emp, 20), 37) → 20,200,20,NULL,5 ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00%" → "\x01\x0c\x05\x02(\x02\xfb\x90\x01\x02(\x00\x02\n"]
++mvcc:Version(sql:Row(emp, 30), 4) → 30,'c',300 ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x1e\x00\x00\x00\x00\x00\x00\x00\x00\x00\x04" → "\x01\n\x03\x02<\x04\x01c\x02\xfbX\x02"]
++mvcc:Version(sql:Row(emp, 30), 5) → 30,'c',300,1 ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x1e\x00\x00\x00\x00\x00\x00\x00\x00\x00\x05" → "\x01\x0c\x04\x02<\x04\x01c\x02\xfbX\x02\x02\x02"]
++mvcc:Version(sql:Row(emp, 30), 13) → 30,'c',300,1,20 ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x1e\x00\x00\x00\x00\x00\x00\x00\x00\x00\r" → "\x01\x0e\x05\x02<\x04\x01c\x02\xfbX\x02\x02\x02\x02("]
++mvcc:Version(sql:Row(emp, 30), 14) → 30,'c',300,1,20,NULL ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x1e\x00\x00\x00\x00\x00\x00\x00\x00\x00\x0e" → "\x01\x0f\x06\x02<\x04\x01c\x02\xfbX\x02\x02\x02\x02(\x00"]
++mvcc:Version(sql:Row(emp, 30), 15) → 30,'c',300,1,20,NULL,NaN ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x1e\x00\x00\x00\x00\x00\x00\x00\x00\x00\x0f" → "\x01\x18\x07\x02<\x04\x01c\x02\xfbX\x02\x02\x02\x02(\x00\x03\x00\x00\x00\x00\x00\x00\xf8\x7f"]
++mvcc:Version(sql:Row(emp, 30), 28) → 30,'c',300,1,20,NULL,NaN,NULL ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x1e\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1c" → "\x01\x19\x08\x02<\x04\x01c\x02\xfbX\x02\x02\x02\x02(\x00\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x00"]
++mvcc:Version(sql:Row(emp, 30), 32) → 30,'c',300,20,NULL,NaN,NULL ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x1e\x00\x00\x00\x00\x00\x00\x00\x00\x00 " → "\x01\x17\x07\x02<\x04\x01c\x02\xfbX\x02\x02(\x00\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x00"]
++mvcc:Version(sql:Row(emp, 30), 34) → 30,'c',300,20,NaN,NULL ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x1e\x00\x00\x00\x00\x00\x00\x00\x00\x00\"" → "\x01\x16\x06\x02<\x04\x01c\x02\xfbX\x02\x02(\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x00"]
++mvcc:Version(sql:Row(emp, 30), 35) → 30,'c',300,20,NaN,NULL,5 ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x1e\x00\x00\x00\x00\x00\x00\x00\x00\x00#" → "\x01\x18\x07\x02<\x04\x01c\x02\xfbX\x02\x02(\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x00\x02\n"]
++mvcc:Version(sql:Row(emp, 30), 36) → 30,300,20,NaN,NULL,5 ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x1e\x00\x00\x00\x00\x00\x00\x00\x00\x00$" → "\x01\x15\x06\x02<\x02\xfbX\x02\x02(\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x00\x02\n"]
++mvcc:Version(sql:Row(emp, 30), 37) → 30,300,20,NULL,5 ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x1e\x00\x00\x00\x00\x00\x00\x00\x00\x00%" → "\x01\x0c\x05\x02<\x02\xfbX\x02\x02(\x00\x02\n"]
++mvcc:Version(sql:Row(emp, 40), 16) → 40,'d',400,1,20,NULL,NaN ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff(\x00\x00\x00\x00\x00\x00\x00\x00\x00\x10" → "\x01\x18\x07\x02P\x04\x01d\x02\xfb \x03\x02\x02\x02(\x00\x03\x00\x00\x00\x00\x00\x00\xf8\x7f"]
++mvcc:Version(sql:Row(emp, 40), 28) → 40,'d',400,1,20,NULL,NaN,NULL ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff(\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1c" → "\x01\x19\x08\x02P\x04\x01d\x02\xfb \x03\x02\x02\x02(\x00\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x00"]
++mvcc:Version(sql:Row(emp, 40), 32) → 40,'d',400,20,NULL,NaN,NULL ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff(\x00\x00\x00\x00\x00\x00\x00\x00\x00 " → "\x01\x17\x07\x02P\x04\x01d\x02\xfb \x03\x02(\x00\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x00"]
++mvcc:Version(sql:Row(emp, 40), 34) → 40,'d',400,20,NaN,NULL ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff(\x00\x00\x00\x00\x00\x00\x00\x00\x00\"" → "\x01\x16\x06\x02P\x04\x01d\x02\xfb \x03\x02(\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x00"]
++mvcc:Version(sql:Row(emp, 40), 35) → 40,'d',400,20,NaN,NULL,5 ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff(\x00\x00\x00\x00\x00\x00\x00\x00\x00#" → "\x01\x18\x07\x02P\x04\x01d\x02\xfb \x03\x02(\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x00\x02\n"]
++mvcc:Version(sql:Row(emp, 40), 36) → 40,400,20,NaN,NULL,5 ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff(\x00\x00\x00\x00\x00\x00\x00\x00\x00$" → "\x01\x15\x06\x02P\x02\xfb \x03\x02(\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x00\x02\n"]
++mvcc:Version(sql:Row(emp, 40), 37) → 40,400,20,NULL,5 ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff(\x00\x00\x00\x00\x00\x00\x00\x00\x00%" → "\x01\x0c\x05\x02P\x02\xfb \x03\x02(\x00\x02\n"]
++mvcc:Version(sql:Row(emp, 50), 18) → 50,'e',500,1,20,4,NaN ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff2\x00\x00\x00\x00\x00\x00\x00\x00\x00\x12" → "\x01\x19\x07\x02d\x04\x01e\x02\xfb\xe8\x03\x02\x02\x02(\x02\x08\x03\x00\x00\x00\x00\x00\x00\xf8\x7f"]
++mvcc:Version(sql:Row(emp, 50), 28) → 50,'e',500,1,20,4,NaN,NULL ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff2\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1c" → "\x01\x1a\x08\x02d\x04\x01e\x02\xfb\xe8\x03\x02\x02\x02(\x02\x08\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x00"]
++mvcc:Version(sql:Row(emp, 50), 32) → 50,'e',500,20,4,NaN,NULL ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff2\x00\x00\x00\x00\x00\x00\x00\x00\x00 " → "\x01\x18\x07\x02d\x04\x01e\x02\xfb\xe8\x03\x02(\x02\x08\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x00"]
++mvcc:Version(sql:Row(emp, 50), 34) → 50,'e',500,20,NaN,NULL ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff2\x00\x00\x00\x00\x00\x00\x00\x00\x00\"" → "\x01\x16\x06\x02d\x04\x01e\x02\xfb\xe8\x03\x02(\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x00"]
++mvcc:Version(sql:Row(emp, 50), 35) → 50,'e',500,20,NaN,NULL,5 ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff2\x00\x00\x00\x00\x00\x00\x00\x00\x00#" → "\x01\x18\x07\x02d\x04\x01e\x02\xfb\xe8\x03\x02(\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x00\x02\n"]
++mvcc:Version(sql:Row(emp, 50), 36) → 50,500,20,NaN,NULL,5 ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff2\x00\x00\x00\x00\x00\x00\x00\x00\x00$" → "\x01\x15\x06\x02d\x02\xfb\xe8\x03\x02(\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x00\x02\n"]
++mvcc:Version(sql:Row(emp, 50), 37) → 50,500,20,NULL,5 ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff2\x00\x00\x00\x00\x00\x00\x00\x00\x00%" → "\x01\x0c\x05\x02d\x02\xfb\xe8\x03\x02(\x00\x02\n"]
++mvcc:Version(sql:Row(emp, 70), 30) → 70,'x',NULL,1,70,NULL,NaN,NULL ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xffF\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1e" → "\x01\x16\x08\x02\x8c\x04\x01x\x00\x02\x02\x02\x8c\x00\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x00"]
++mvcc:Version(sql:Row(emp, 70), 32) → 70,'x',NULL,70,NULL,NaN,NULL ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xffF\x00\x00\x00\x00\x00\x00\x00\x00\x00 " → "\x01\x14\x07\x02\x8c\x04\x01x\x00\x02\x8c\x00\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x00"]
++mvcc:Version(sql:Row(emp, 70), 34) → 70,'x',NULL,70,NaN,NULL ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xffF\x00\x00\x00\x00\x00\x00\x00\x00\x00\"" → "\x01\x13\x06\x02\x8c\x04\x01x\x00\x02\x8c\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x00"]
++mvcc:Version(sql:Row(emp, 70), 35) → 70,'x',NULL,70,NaN,NULL,5 ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xffF\x00\x00\x00\x00\x00\x00\x00\x00\x00#" → "\x01\x15\x07\x02\x8c\x04\x01x\x00\x02\x8c\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x00\x02\n"]
++mvcc:Version(sql:Row(emp, 70), 36) → 70,NULL,70,NaN,NULL,5 ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xffF\x00\x00\x00\x00\x00\x00\x00\x00\x00$" → "\x01\x12\x06\x02\x8c\x00\x02\x8c\x03\x00\x00\x00\x00\x00\x00\xf8\x7f\x00\x02\n"]
++mvcc:Version(sql:Row(emp, 70), 37) → 70,NULL,70,NULL,5 ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xffF\x00\x00\x00\x00\x00\x00\x00\x00\x00%" → "\x01\t\x05\x02\x8c\x00\x02\x8c\x00\x02\n"]
++mvcc:Version(sql:Row(emp, 90), 38) → 90,900,20,NULL,5 ["\x04\x02emp\x00\xff\x00\xff\x02\x80\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xffZ\x00\x00\x00\x00\x00\x00\x00\x00\x00&" → "\x01\x0c\x05\x02\xb4\x02\xfb\x08\x07\x02(\x00\x02\n"]
++
++# Primary key in the middle.
++> CREATE TABLE m (a INT, b STRING PRIMARY KEY, c INT INDEX)
++> INSERT INTO m VALUES (1, 'x', 1), (2, 'y', 2)
++> ALTER TABLE m DROP a
++[plan]> SELECT * FROM m WHERE b = 'y'
++[plan]> SELECT * FROM m WHERE c = 2
++> UPDATE m SET b = 'z' WHERE c = 2
++> SELECT * FROM m
++> DELETE FROM m WHERE b = 'x'
++> SELECT * FROM m
++schema m
++---
++KeyLookup: m ('y')
++'y', 2
++IndexLookup: m.c (2)
++'y', 2
++'x', 1
++'z', 2
++'z', 2
++CREATE TABLE m (
++  b STRING PRIMARY KEY,
++  c INTEGER DEFAULT NULL INDEX
++)
++
++# Empty table checks
++> CREATE TABLE empty (id INT PRIMARY KEY)
++> CREATE TABLE d (id INT PRIMARY KEY)
++> ALTER TABLE empty ADD c INT NOT NULL
++> ALTER TABLE empty ADD r INT DEFAULT 9 REFERENCES d
++!> INSERT INTO empty VALUES (1)
++!> INSERT INTO empty VALUES (1, 2)
++> INSERT INTO empty VALUES (1, 2, NULL)
++> ALTER TABLE empty ADD u INT UNIQUE DEFAULT 0
++!> INSERT INTO empty VALUES (2, 2, NULL)
++schema empty
++---
++Error: invalid input: no value given for column c with no default
++Error: invalid input: reference 9 not in table d
++Error: invalid input: value 0 already in unique column u
++CREATE TABLE empty (
++  id INTEGER PRIMARY KEY,
++  c INTEGER NOT NULL,
++  r INTEGER DEFAULT 9 INDEX REFERENCES d,
++  u INTEGER DEFAULT 0 UNIQUE INDEX
++)
+diff --git a/src/sql/testscripts/task/alter_table_syntax b/src/sql/testscripts/task/alter_table_syntax
+new file mode 100644
+index 0000000..fd36a2c
+--- /dev/null
++++ b/src/sql/testscripts/task/alter_table_syntax
+@@ -0,0 +1,217 @@
++# ALTER TABLE syntax errors.
++> CREATE TABLE t (id INT PRIMARY KEY, v STRING)
++---
++ok
++
++!> ALTER t ADD c INT
++---
++Error: invalid input: expected token TABLE, found t
++
++!> ALTER TABLE 1 DROP c
++---
++Error: invalid input: expected identifier, got 1
++
++!> ALTER TABLE t MODIFY v INT
++---
++Error: invalid input: unexpected token modify
++
++!> ALTER TABLE t ADD COLUMN c BLOB
++---
++Error: invalid input: unexpected token blob
++
++!> ALTER TABLE t ADD c INT NULL NOT NULL
++---
++Error: invalid input: nullability already set for column c
++
++!> ALTER TABLE t ADD c INT TO
++---
++Error: invalid input: unexpected keyword TO
++
++!> ALTER TABLE t RENAME COLUMN v w
++---
++Error: invalid input: expected token TO, found w
++
++!> ALTER TABLE t ADD COLUMN c INT, ADD COLUMN d INT
++---
++Error: invalid input: unexpected token ,
++
++!> ALTER TABLE t
++---
++Error: invalid input: unexpected end of input
++
++!> ALTER TABLE t DROP
++---
++Error: invalid input: unexpected end of input
++
++!> ALTER TABLE t RENAME v TO
++---
++Error: invalid input: unexpected end of input
++
++!> ALTER TABLE t ADD column INT
++---
++Error: invalid input: expected identifier, got INT
++
++!> ALTER TABLE t DROP COLUMN column
++---
++Error: invalid input: expected identifier, got COLUMN
++
++!> ALTER TABLE t DROP COLUMN IF EXISTS v
++---
++Error: invalid input: expected identifier, got IF
++
++!> ALTER TABLE t RENAME TO u
++---
++Error: invalid input: expected identifier, got TO
++
++!> ALTER TABLE missing DROP COLUMN IF EXISTS v
++---
++Error: invalid input: expected identifier, got IF
++
++!> CREATE TABLE add (id INT PRIMARY KEY)
++---
++Error: invalid input: expected identifier, got ADD
++
++!> SELECT 1 AS to
++---
++Error: invalid input: expected identifier, got TO
++
++!> ALTER
++---
++Error: invalid input: unexpected end of input
++
++!> ALTER TABLE t ADD c INT;;
++---
++Error: invalid input: unexpected token ;
++
++> ALTER TABLE t ADD c INT;
++---
++ok
++
++> alter table t add column d int
++---
++ok
++
++> Alter Table T Rename D To E
++---
++ok
++
++> ALTER TABLE t ADD COLUMN "column" INT
++---
++ok
++
++> ALTER TABLE t ADD "TO" INT
++---
++ok
++
++schema t
++---
++CREATE TABLE t (
++  id INTEGER PRIMARY KEY,
++  v STRING DEFAULT NULL,
++  c INTEGER DEFAULT NULL,
++  e INTEGER DEFAULT NULL,
++  "column" INTEGER DEFAULT NULL,
++  "TO" INTEGER DEFAULT NULL
++)
++
++# Checks
++!> ALTER TABLE missing ADD c INT
++---
++Error: invalid input: table missing does not exist
++
++!> ALTER TABLE t ADD c2 INT PRIMARY KEY
++---
++Error: invalid input: can't add primary key column c2 to table t
++
++!> ALTER TABLE t ADD c2 INT PRIMARY KEY DEFAULT id
++---
++Error: invalid input: can't add primary key column c2 to table t
++
++!> ALTER TABLE t ADD c2 INT DEFAULT id
++---
++Error: invalid input: expression must be constant, found column id
++
++!> ALTER TABLE t ADD COLUMN ID STRING
++---
++Error: invalid input: column id already exists in table t
++
++> ALTER TABLE t ADD COLUMN "ID" STRING
++---
++ok
++
++!> ALTER TABLE t ADD COLUMN "" INT
++---
++Error: invalid input: column name can't be empty
++
++!> ALTER TABLE t ADD c3 FLOAT DEFAULT 1
++---
++Error: invalid input: invalid default type INTEGER for FLOAT column c3
++
++!> ALTER TABLE t ADD c3 INT NOT NULL DEFAULT NULL
++---
++Error: invalid input: invalid NULL default for non-nullable column c3
++
++!> ALTER TABLE t ADD c3 INT REFERENCES x
++---
++Error: invalid input: unknown table x referenced by column c3
++
++!> ALTER TABLE t ADD c3 STRING REFERENCES t
++---
++Error: invalid input: can't reference INTEGER primary key of t from STRING column c3
++
++!> ALTER TABLE t DROP COLUMN nope
++---
++Error: invalid input: unknown column nope in table t
++
++!> ALTER TABLE t DROP COLUMN id
++---
++Error: invalid input: can't drop primary key column id of table t
++
++!> ALTER TABLE t RENAME COLUMN nope TO x
++---
++Error: invalid input: unknown column nope in table t
++
++!> ALTER TABLE t RENAME COLUMN v TO v
++---
++Error: invalid input: column v already exists in table t
++
++!> ALTER TABLE t RENAME COLUMN v TO V
++---
++Error: invalid input: column v already exists in table t
++
++!> ALTER TABLE t RENAME COLUMN v TO c
++---
++Error: invalid input: column c already exists in table t
++
++!> ALTER TABLE t RENAME COLUMN v TO ""
++---
++Error: invalid input: column name can't be empty
++
++> CREATE TABLE one (id INT PRIMARY KEY)
++---
++ok
++
++!> ALTER TABLE one DROP id
++---
++Error: invalid input: can't drop primary key column id of table one
++
++[plan]> ALTER TABLE t ADD COLUMN rating FLOAT DEFAULT 5.0
++---
++AlterTable: t
++
++> EXPLAIN ALTER TABLE t DROP rating
++---
++ok
++
++schema t
++---
++CREATE TABLE t (
++  id INTEGER PRIMARY KEY,
++  v STRING DEFAULT NULL,
++  c INTEGER DEFAULT NULL,
++  e INTEGER DEFAULT NULL,
++  "column" INTEGER DEFAULT NULL,
++  "TO" INTEGER DEFAULT NULL,
++  ID STRING DEFAULT NULL,
++  rating FLOAT DEFAULT 5.0
++)
+diff --git a/src/sql/testscripts/task/alter_table_transactions b/src/sql/testscripts/task/alter_table_transactions
+new file mode 100644
+index 0000000..229b32a
+--- /dev/null
++++ b/src/sql/testscripts/task/alter_table_transactions
+@@ -0,0 +1,102 @@
++> CREATE TABLE t (id INT PRIMARY KEY, v STRING)
++> INSERT INTO t VALUES (1, 'a'), (2, 'b')
++---
++ok
++
++# Failing alter in a transaction changes nothing.
++> BEGIN
++!> ALTER TABLE t ADD COLUMN u INT UNIQUE DEFAULT 7
++> SELECT * FROM t
++schema t
++> ALTER TABLE t ADD COLUMN u INT INDEX
++[plan]> SELECT * FROM t WHERE u IS NULL
++> ROLLBACK
++schema t
++> SELECT * FROM t
++---
++Error: invalid input: value 7 already in unique column u
++1, 'a'
++2, 'b'
++CREATE TABLE t (
++  id INTEGER PRIMARY KEY,
++  v STRING DEFAULT NULL
++)
++IndexLookup: t.u (NULL)
++1, 'a', NULL
++2, 'b', NULL
++CREATE TABLE t (
++  id INTEGER PRIMARY KEY,
++  v STRING DEFAULT NULL
++)
++1, 'a'
++2, 'b'
++
++# Isolation.
++a:> BEGIN
++b:> BEGIN
++a:> ALTER TABLE t RENAME v TO w
++a:> ALTER TABLE t ADD x INT DEFAULT 3 INDEX
++b:> SELECT * FROM t
++b:schema t
++b:[plan]> SELECT * FROM t WHERE v = 'a'
++b:!> ALTER TABLE t ADD y INT
++b:!> ALTER TABLE t DROP nope
++a:> COMMIT
++c:> BEGIN
++b:schema t
++c:schema t
++b:!> ALTER TABLE t ADD y INT
++b:> COMMIT
++c:[plan]> SELECT * FROM t WHERE x = 3
++c:> COMMIT
++---
++b: 1, 'a'
++b: 2, 'b'
++b: CREATE TABLE t (
++b:   id INTEGER PRIMARY KEY,
++b:   v STRING DEFAULT NULL
++b: )
++b: Scan: t (t.v = 'a')
++b: 1, 'a'
++b: Error: serialization failure, retry transaction
++b: Error: invalid input: unknown column nope in table t
++b: CREATE TABLE t (
++b:   id INTEGER PRIMARY KEY,
++b:   v STRING DEFAULT NULL
++b: )
++c: CREATE TABLE t (
++c:   id INTEGER PRIMARY KEY,
++c:   w STRING DEFAULT NULL,
++c:   x INTEGER DEFAULT 3 INDEX
++c: )
++b: Error: serialization failure, retry transaction
++c: IndexLookup: t.x (3)
++c: 1, 'a', 3
++c: 2, 'b', 3
++
++# Read-only.
++> BEGIN READ ONLY
++!> ALTER TABLE t ADD y INT
++!> ALTER TABLE t DROP nope
++!> ALTER TABLE nope DROP x
++> COMMIT
++---
++Error: read-only transaction
++Error: invalid input: unknown column nope in table t
++Error: invalid input: table nope does not exist
++
++# Concurrent drop.
++a:> BEGIN
++b:> BEGIN
++a:> DROP TABLE t
++b:!> ALTER TABLE t DROP x
++a:> ROLLBACK
++b:> ROLLBACK
++schema t
++---
++b: Error: serialization failure, retry transaction
++CREATE TABLE t (
++  id INTEGER PRIMARY KEY,
++  w STRING DEFAULT NULL,
++  x INTEGER DEFAULT 3 INDEX
++)
+diff --git a/src/sql/types/mod.rs b/src/sql/types/mod.rs
+index 697f230..3ceb5d2 100644
+--- a/src/sql/types/mod.rs
++++ b/src/sql/types/mod.rs
+@@ -5,5 +5,5 @@ mod schema;
+ mod value;
+ 
+ pub use expression::Expression;
+-pub use schema::{Column, Table};
++pub use schema::{Column, Table, TableAlteration};
+ pub use value::{DataType, Label, Row, Rows, Value};
+diff --git a/src/sql/types/schema.rs b/src/sql/types/schema.rs
+index 30d74c6..9523b11 100644
+--- a/src/sql/types/schema.rs
++++ b/src/sql/types/schema.rs
+@@ -11,8 +11,9 @@ use crate::sql::parser::is_ident;
+ 
+ /// A table schema, which specifies its data structure and constraints.
+ ///
+-/// Tables can't change after they are created. There is no ALTER TABLE nor
+-/// CREATE/DROP INDEX, only CREATE TABLE and DROP TABLE.
++/// Tables are created with CREATE TABLE, dropped with DROP TABLE, and their
++/// columns can be added, dropped, or renamed with ALTER TABLE. There is no
++/// CREATE/DROP INDEX.
+ #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+ pub struct Table {
+     /// The table name. Unique identifier for the table. Can't be empty.
+@@ -26,6 +27,17 @@ pub struct Table {
+ 
+ impl encoding::Value for Table {}
+ 
++/// A change to the columns of an existing table (ALTER TABLE).
++#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
++pub enum TableAlteration {
++    /// Adds the given column as the last column of the table.
++    AddColumn(Column),
++    /// Drops the given column.
++    DropColumn(String),
++    /// Renames a column.
++    RenameColumn { from: String, to: String },
++}
++
+ /// A table column.
+ #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+ pub struct Column {

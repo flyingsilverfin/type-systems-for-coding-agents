@@ -1,0 +1,828 @@
+diff --git a/src/sql/parser/ast.rs b/src/sql/parser/ast.rs
+index 1f8453a..528af23 100644
+--- a/src/sql/parser/ast.rs
++++ b/src/sql/parser/ast.rs
+@@ -344,6 +344,11 @@ pub enum Operator {
+     Subtract(Box<Expression>, Box<Expression>),     // a - b
+ 
+     Like(Box<Expression>, Box<Expression>), // a LIKE b
++
++    Between(Box<Expression>, Box<Expression>, Box<Expression>), // a BETWEEN b AND c
++    NotBetween(Box<Expression>, Box<Expression>, Box<Expression>), // a NOT BETWEEN b AND c
++    In(Box<Expression>, Vec<Expression>),                       // a IN (b, c, ...)
++    NotIn(Box<Expression>, Vec<Expression>),                    // a NOT IN (b, c, ...)
+ }
+ 
+ impl Expression {
+@@ -380,6 +385,13 @@ impl Expression {
+                 | IsNot(expr, _)
+                 | Negate(expr)
+                 | Not(expr) => expr.walk(visitor),
++
++                Between(expr, low, high) | NotBetween(expr, low, high) => {
++                    expr.walk(visitor) && low.walk(visitor) && high.walk(visitor)
++                }
++                In(expr, list) | NotIn(expr, list) => {
++                    expr.walk(visitor) && list.iter().all(|e| e.walk(visitor))
++                }
+             },
+ 
+             Self::Function(_, exprs) => exprs.iter().any(|expr| expr.walk(visitor)),
+@@ -430,6 +442,16 @@ impl Expression {
+                 | IsNot(expr, _)
+                 | Negate(expr)
+                 | Not(expr) => expr.collect(visitor, exprs),
++
++                Between(expr, low, high) | NotBetween(expr, low, high) => {
++                    expr.collect(visitor, exprs);
++                    low.collect(visitor, exprs);
++                    high.collect(visitor, exprs);
++                }
++                In(expr, list) | NotIn(expr, list) => {
++                    expr.collect(visitor, exprs);
++                    list.iter().for_each(|e| e.collect(visitor, exprs));
++                }
+             },
+ 
+             Self::Function(_, args) => args.iter().for_each(|arg| arg.collect(visitor, exprs)),
+@@ -470,6 +492,13 @@ impl Expression {
+                 Subtract(lhs, rhs) => Subtract(xform(lhs), xform(rhs)),
+ 
+                 Like(lhs, rhs) => Like(xform(lhs), xform(rhs)),
++
++                Between(expr, low, high) => Between(xform(expr), xform(low), xform(high)),
++                NotBetween(expr, low, high) => NotBetween(xform(expr), xform(low), xform(high)),
++                In(expr, list) => In(xform(expr), list.into_iter().map(|e| e.transform(f)).collect()),
++                NotIn(expr, list) => {
++                    NotIn(xform(expr), list.into_iter().map(|e| e.transform(f)).collect())
++                }
+             }),
+             Self::Function(name, args) => {
+                 Self::Function(name, args.into_iter().map(|arg| arg.transform(f)).collect())
+@@ -479,20 +508,59 @@ impl Expression {
+         f(expr)
+     }
+ 
+-    /// Desugars the expression: a IS NOT NULL/NAN becomes NOT (a IS NULL/NAN).
+-    /// The parser keeps IS NOT for statement digests, but the planner only
+-    /// knows IS, so that e.g. GROUP BY and aggregate expressions match
+-    /// regardless of how they were written.
++    /// Desugars the expression: a IS NOT NULL/NAN becomes NOT (a IS NULL/NAN),
++    /// and BETWEEN and IN are expanded into comparisons:
++    ///
++    /// * a BETWEEN b AND c becomes a >= b AND a <= c.
++    /// * a NOT BETWEEN b AND c becomes NOT (a >= b AND a <= c).
++    /// * a IN (b, c, ...) becomes a = b OR a = c OR ...
++    /// * a NOT IN (b, c, ...) becomes NOT (a = b OR a = c OR ...).
++    ///
++    /// The parser keeps these constructs for statement digests, but the
++    /// planner only knows the canonical forms, so that e.g. GROUP BY and
++    /// aggregate expressions match regardless of how they were written.
+     pub fn desugar(self) -> Expression {
+         self.transform(&|expr| match expr {
+-            Self::Operator(Operator::IsNot(expr, literal)) => {
+-                Operator::Not(Operator::Is(expr, literal).into()).into()
+-            }
++            Self::Operator(op) => op.desugar_node(),
+             expr => expr,
+         })
+     }
+ }
+ 
++impl Operator {
++    /// Desugars a single operator node (not its children), see
++    /// Expression::desugar.
++    pub fn desugar_node(self) -> Expression {
++        match self {
++            Self::IsNot(expr, literal) => Self::Not(Self::Is(expr, literal).into()).into(),
++            Self::Between(expr, low, high) => Self::between(expr, low, high),
++            Self::NotBetween(expr, low, high) => {
++                Self::Not(Box::new(Self::between(expr, low, high))).into()
++            }
++            Self::In(expr, list) => Self::r#in(expr, list),
++            Self::NotIn(expr, list) => Self::Not(Box::new(Self::r#in(expr, list))).into(),
++            op => op.into(),
++        }
++    }
++
++    /// Expands a BETWEEN b AND c into a >= b AND a <= c.
++    fn between(expr: Box<Expression>, low: Box<Expression>, high: Box<Expression>) -> Expression {
++        Self::And(
++            Self::GreaterThanOrEqual(expr.clone(), low).into(),
++            Self::LessThanOrEqual(expr, high).into(),
++        )
++        .into()
++    }
++
++    /// Expands a IN (b, c, ...) into a = b OR a = c OR ...
++    fn r#in(expr: Box<Expression>, list: Vec<Expression>) -> Expression {
++        list.into_iter()
++            .map(|item| Expression::from(Self::Equal(expr.clone(), Box::new(item))))
++            .reduce(|lhs, rhs| Self::Or(Box::new(lhs), Box::new(rhs)).into())
++            .expect("empty IN list") // enforced by parser
++    }
++}
++
+ impl core::convert::From<Literal> for Expression {
+     fn from(literal: Literal) -> Self {
+         Self::Literal(literal)
+diff --git a/src/sql/parser/digest.rs b/src/sql/parser/digest.rs
+index 9e70c61..043944c 100644
+--- a/src/sql/parser/digest.rs
++++ b/src/sql/parser/digest.rs
+@@ -254,6 +254,13 @@ fn expression(expr: &Expression) -> String {
+         Subtract(lhs, rhs) => infix(lhs, "-", rhs, precedence),
+ 
+         Like(lhs, rhs) => infix(lhs, "LIKE", rhs, precedence),
++
++        Between(expr, low, high) => between(expr, "BETWEEN", low, high, precedence),
++        NotBetween(expr, low, high) => between(expr, "NOT BETWEEN", low, high, precedence),
++        In(expr, list) => format!("{} IN ({})", operand(expr, precedence), expressions(list)),
++        NotIn(expr, list) => {
++            format!("{} NOT IN ({})", operand(expr, precedence), expressions(list))
++        }
+     }
+ }
+ 
+@@ -264,6 +271,24 @@ fn infix(lhs: &Expression, op: &str, rhs: &Expression, precedence: u8) -> String
+     format!("{} {op} {}", operand(lhs, precedence), operand(rhs, precedence + 1))
+ }
+ 
++/// Formats a (NOT) BETWEEN operator. Like a left-associative infix operator,
++/// the left operand is parenthesized if its precedence is lower, and the
++/// bounds if their precedence is the same or lower.
++fn between(
++    expr: &Expression,
++    op: &str,
++    low: &Expression,
++    high: &Expression,
++    precedence: u8,
++) -> String {
++    format!(
++        "{} {op} {} AND {}",
++        operand(expr, precedence),
++        operand(low, precedence + 1),
++        operand(high, precedence + 1)
++    )
++}
++
+ /// Formats an operand, parenthesized if its precedence is below the given
+ /// minimum precedence.
+ fn operand(expr: &Expression, min_precedence: u8) -> String {
+@@ -295,7 +320,15 @@ fn precedence(expr: &Expression) -> u8 {
+             Or(_, _) => 1,
+             And(_, _) => 2,
+             Not(_) => 3,
+-            Equal(_, _) | NotEqual(_, _) | Like(_, _) | Is(_, _) | IsNot(_, _) => 4,
++            Equal(_, _)
++            | NotEqual(_, _)
++            | Like(_, _)
++            | Is(_, _)
++            | IsNot(_, _)
++            | Between(_, _, _)
++            | NotBetween(_, _, _)
++            | In(_, _)
++            | NotIn(_, _) => 4,
+             GreaterThan(_, _)
+             | GreaterThanOrEqual(_, _)
+             | LessThan(_, _)
+@@ -366,6 +399,12 @@ mod tests {
+     #[test_case("p = (q IS NULL)" => "p = (q IS NULL)"; "is in equal")]
+     #[test_case("(p AND q) IS NOT NAN" => "(p AND q) IS NOT NAN"; "and in is not")]
+     #[test_case("NOT ((a)) IS NULL" => "NOT a IS NULL"; "not is null")]
++    #[test_case("a + 1 between (b = c) and d < e" => "a + ? BETWEEN (b = c) AND d < e"; "between")]
++    #[test_case("(a not between b and c) not between (d between e and f) and g"
++        => "a NOT BETWEEN b AND c NOT BETWEEN (d BETWEEN e AND f) AND g"; "not between")]
++    #[test_case("a in (1, b and c, (d in (e)))" => "a IN (?, b AND c, d IN (e))"; "in list")]
++    #[test_case("NOT (a = b) not in (c)" => "NOT a = b NOT IN (c)"; "not in")]
++    #[test_case("a = (b in (c))" => "a = (b IN (c))"; "in in equal")]
+     #[test_case("sqrt((a + b))" => "sqrt(a + b)"; "function args")]
+     #[test_case("t.\"Col\" LIKE 'x%'" => "t.Col LIKE ?"; "quoted column case")]
+     #[test_case("\"select\".\"a\"\"b\"" => "\"select\".\"a\"\"b\""; "quoted column")]
+diff --git a/src/sql/parser/lexer.rs b/src/sql/parser/lexer.rs
+index 7c89259..81c18bd 100644
+--- a/src/sql/parser/lexer.rs
++++ b/src/sql/parser/lexer.rs
+@@ -91,6 +91,7 @@ pub enum Keyword {
+     As,
+     Asc,
+     Begin,
++    Between,
+     Bool,
+     Boolean,
+     By,
+@@ -113,6 +114,7 @@ pub enum Keyword {
+     Having,
+     If,
+     Import,
++    In,
+     Index,
+     Infinity,
+     Inner,
+@@ -177,6 +179,7 @@ impl TryFrom<&str> for Keyword {
+             "asc" => Self::Asc,
+             "and" => Self::And,
+             "begin" => Self::Begin,
++            "between" => Self::Between,
+             "bool" => Self::Bool,
+             "boolean" => Self::Boolean,
+             "by" => Self::By,
+@@ -199,6 +202,7 @@ impl TryFrom<&str> for Keyword {
+             "having" => Self::Having,
+             "if" => Self::If,
+             "import" => Self::Import,
++            "in" => Self::In,
+             "index" => Self::Index,
+             "infinity" => Self::Infinity,
+             "inner" => Self::Inner,
+@@ -261,6 +265,7 @@ impl Display for Keyword {
+             Self::Asc => "ASC",
+             Self::And => "AND",
+             Self::Begin => "BEGIN",
++            Self::Between => "BETWEEN",
+             Self::Bool => "BOOL",
+             Self::Boolean => "BOOLEAN",
+             Self::By => "BY",
+@@ -283,6 +288,7 @@ impl Display for Keyword {
+             Self::Having => "HAVING",
+             Self::If => "IF",
+             Self::Import => "IMPORT",
++            Self::In => "IN",
+             Self::Index => "INDEX",
+             Self::Infinity => "INFINITY",
+             Self::Inner => "INNER",
+@@ -339,6 +345,7 @@ impl Display for Keyword {
+ /// lexical tokens (e.g. keyword, number, string, etc), which are passed on to
+ /// the SQL parser. In doing so, it strips away basic syntactic noise such as
+ /// whitespace, case, and quotes, and performs initial symbol validation.
++#[derive(Clone)]
+ pub struct Lexer<'a> {
+     chars: Peekable<Chars<'a>>,
+ }
+diff --git a/src/sql/parser/parser.rs b/src/sql/parser/parser.rs
+index 8bded4a..5cb598b 100644
+--- a/src/sql/parser/parser.rs
++++ b/src/sql/parser/parser.rs
+@@ -16,6 +16,10 @@ use crate::sql::types::DataType;
+ /// the planner.
+ pub struct Parser<'a> {
+     pub lexer: Peekable<Lexer<'a>>,
++    /// Set while parsing the top level of a column's DEFAULT expression, which
++    /// may be followed by a NOT NULL column constraint. A NOT after an operand
++    /// then only belongs to the expression if it's followed by BETWEEN or IN.
++    column_default: bool,
+ }
+ 
+ impl Parser<'_> {
+@@ -45,7 +49,7 @@ impl Parser<'_> {
+ 
+     /// Creates a new parser for the given raw SQL string.
+     fn new(input: &str) -> Parser<'_> {
+-        Parser { lexer: Lexer::new(input).peekable() }
++        Parser { lexer: Lexer::new(input).peekable(), column_default: false }
+     }
+ 
+     /// Fetches the next lexer token, or errors if none is found.
+@@ -246,7 +250,7 @@ impl Parser<'_> {
+                     }
+                     column.nullable = Some(false)
+                 }
+-                Keyword::Default => column.default = Some(self.parse_expression()?),
++                Keyword::Default => column.default = Some(self.parse_column_default()?),
+                 Keyword::Unique => column.unique = true,
+                 Keyword::Index => column.index = true,
+                 Keyword::References => column.references = Some(self.next_ident()?),
+@@ -670,7 +674,21 @@ impl Parser<'_> {
+     ///   op = parse_infix_operator(prec=0) = None (end of expression)
+     ///   return lhs = ((2 ^ (3 ^ 2)) - (4 * 3))
+     fn parse_expression(&mut self) -> Result<ast::Expression> {
+-        self.parse_expression_at(0)
++        // A nested expression (e.g. in parentheses or function arguments) is
++        // never followed by a column constraint.
++        let column_default = std::mem::replace(&mut self.column_default, false);
++        let result = self.parse_expression_at(0);
++        self.column_default = column_default;
++        result
++    }
++
++    /// Parses a column DEFAULT expression. It may be followed by column
++    /// constraints such as NOT NULL.
++    fn parse_column_default(&mut self) -> Result<ast::Expression> {
++        let column_default = std::mem::replace(&mut self.column_default, true);
++        let result = self.parse_expression_at(0);
++        self.column_default = column_default;
++        result
+     }
+ 
+     /// Parses an expression at the given minimum precedence.
+@@ -697,10 +715,19 @@ impl Parser<'_> {
+         // The right-hand side expression parsing will recursively apply any
+         // infix operators at or above this operator's precedence to the
+         // right-hand side.
+-        while let Some(infix) = self.parse_infix_operator_at(min_precedence) {
+-            let next_precedence = infix.precedence() + infix.associativity();
+-            let rhs = self.parse_expression_at(next_precedence)?;
+-            lhs = infix.into_expression(lhs, rhs);
++        //
++        // [NOT] BETWEEN and [NOT] IN are handled here too, since they have the
++        // same precedence as = and continue the expression in the same way.
++        loop {
++            if let Some(op) = self.parse_range_operator_at(min_precedence)? {
++                lhs = self.parse_range_operands(op, lhs)?;
++            } else if let Some(infix) = self.parse_infix_operator_at(min_precedence) {
++                let next_precedence = infix.precedence() + infix.associativity();
++                let rhs = self.parse_expression_at(next_precedence)?;
++                lhs = infix.into_expression(lhs, rhs);
++            } else {
++                break;
++            }
+         }
+ 
+         // Apply any postfix operators after the binary operator. Consider e.g.
+@@ -805,6 +832,80 @@ impl Parser<'_> {
+         })
+     }
+ 
++    /// Parses a [NOT] BETWEEN or [NOT] IN operator keyword, if there is one and
++    /// its precedence is at least min_precedence. A NOT after an operand must
++    /// be followed by BETWEEN or IN, except at the top level of a column
++    /// DEFAULT expression where it may instead start a NOT NULL constraint.
++    fn parse_range_operator_at(
++        &mut self,
++        min_precedence: Precedence,
++    ) -> Result<Option<RangeOperator>> {
++        if RangeOperator::PRECEDENCE < min_precedence {
++            return Ok(None);
++        }
++        let negated = match self.peek()? {
++            Some(Token::Keyword(Keyword::Between | Keyword::In)) => false,
++            Some(Token::Keyword(Keyword::Not)) => {
++                if self.column_default {
++                    let mut lookahead = self.lexer.clone();
++                    lookahead.next();
++                    if !matches!(
++                        lookahead.next(),
++                        Some(Ok(Token::Keyword(Keyword::Between | Keyword::In)))
++                    ) {
++                        return Ok(None);
++                    }
++                }
++                self.next()?;
++                true
++            }
++            _ => return Ok(None),
++        };
++        Ok(Some(match self.next()? {
++            Token::Keyword(Keyword::Between) => RangeOperator::Between { negated },
++            Token::Keyword(Keyword::In) => RangeOperator::In { negated },
++            token => return errinput!("unexpected token {token}"),
++        }))
++    }
++
++    /// Parses the operands of a [NOT] BETWEEN or [NOT] IN operator, following
++    /// the operator keyword, and builds the expression.
++    fn parse_range_operands(
++        &mut self,
++        op: RangeOperator,
++        lhs: ast::Expression,
++    ) -> Result<ast::Expression> {
++        // The bounds of BETWEEN are parsed like the right-hand side of =.
++        let bound_precedence = RangeOperator::PRECEDENCE + Associativity::Left;
++        let lhs = Box::new(lhs);
++        Ok(match op {
++            RangeOperator::Between { negated } => {
++                let low = Box::new(self.parse_expression_at(bound_precedence)?);
++                self.expect(Keyword::And.into())?;
++                let high = Box::new(self.parse_expression_at(bound_precedence)?);
++                match negated {
++                    false => ast::Operator::Between(lhs, low, high).into(),
++                    true => ast::Operator::NotBetween(lhs, low, high).into(),
++                }
++            }
++            RangeOperator::In { negated } => {
++                self.expect(Token::OpenParen)?;
++                let mut list = Vec::new();
++                loop {
++                    list.push(self.parse_expression()?);
++                    if !self.next_is(Token::Comma) {
++                        break;
++                    }
++                }
++                self.expect(Token::CloseParen)?;
++                match negated {
++                    false => ast::Operator::In(lhs, list).into(),
++                    true => ast::Operator::NotIn(lhs, list).into(),
++                }
++            }
++        })
++    }
++
+     /// Parses a postfix operator, if there is one and its precedence is at
+     /// least min_precedence.
+     fn parse_postfix_operator_at(
+@@ -968,6 +1069,19 @@ impl InfixOperator {
+     }
+ }
+ 
++/// The [NOT] BETWEEN and [NOT] IN operators. They are parsed separately from
++/// the other infix operators, since their right-hand side isn't a single
++/// expression.
++enum RangeOperator {
++    Between { negated: bool }, // a [NOT] BETWEEN b AND c
++    In { negated: bool },      // a [NOT] IN (b, c, ...)
++}
++
++impl RangeOperator {
++    /// The operator precedence, the same as =.
++    const PRECEDENCE: Precedence = 4;
++}
++
+ /// Postfix operators.
+ enum PostfixOperator {
+     Factorial,           // a!
+diff --git a/src/sql/planner/planner.rs b/src/sql/planner/planner.rs
+index 580fd7f..ddc4980 100644
+--- a/src/sql/planner/planner.rs
++++ b/src/sql/planner/planner.rs
+@@ -579,6 +579,15 @@ impl<'a, C: Catalog> Planner<'a, C> {
+                 ast::Operator::Multiply(lhs, rhs) => Multiply(build(lhs)?, build(rhs)?),
+                 ast::Operator::Negate(expr) => Negate(build(expr)?),
+                 ast::Operator::Subtract(lhs, rhs) => Subtract(build(lhs)?, build(rhs)?),
++
++                // BETWEEN and IN are normally desugared already, but
++                // standalone expressions may contain them.
++                op @ (ast::Operator::Between(..)
++                | ast::Operator::NotBetween(..)
++                | ast::Operator::In(..)
++                | ast::Operator::NotIn(..)) => {
++                    return Self::build_expression(op.desugar_node(), scope);
++                }
+             },
+         })
+     }
+diff --git a/src/sql/testscripts/task/between_in_digest b/src/sql/testscripts/task/between_in_digest
+new file mode 100644
+index 0000000..8f35165
+--- /dev/null
++++ b/src/sql/testscripts/task/between_in_digest
+@@ -0,0 +1,18 @@
++# Statement digests keep BETWEEN and IN as written.
++
++> CREATE TABLE e (id INT PRIMARY KEY, a INT, b INT)
++> INSERT INTO e VALUES (1, 3, 2)
++> SELECT a BETWEEN 1 AND b + 1, (a = 1) NOT BETWEEN (b = 1) AND TRUE, a IN (1, b), (a IN (3)) NOT IN (a = b IN (TRUE)) FROM e
++> SELECT * FROM e WHERE a in (4, 5, 6)
++> SELECT a FROM e GROUP BY a HAVING COUNT(*) BETWEEN 1 AND 2
++---
++TRUE, FALSE, FALSE, TRUE
++3
++
++> SHOW STATEMENTS
++---
++'CREATE TABLE e (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)', 1, 0, 0
++'INSERT INTO e VALUES (?, ?, ?)', 1, 0, 1
++'SELECT a BETWEEN ? AND b + ?, a = ? NOT BETWEEN (b = ?) AND ?, a IN (?, b), a IN (?) NOT IN (a = b IN (?)) FROM e', 1, 0, 1
++'SELECT * FROM e WHERE a IN (?, ?, ?)', 1, 0, 0
++'SELECT a FROM e GROUP BY a HAVING count(*) BETWEEN ? AND ?', 1, 0, 1
+diff --git a/src/sql/testscripts/task/between_in_queries b/src/sql/testscripts/task/between_in_queries
+new file mode 100644
+index 0000000..61eba7b
+--- /dev/null
++++ b/src/sql/testscripts/task/between_in_queries
+@@ -0,0 +1,132 @@
++# BETWEEN and IN in queries.
++
++> CREATE TABLE t (id INT PRIMARY KEY, k INT INDEX, u INT UNIQUE, n INT, lo INT, hi INT, s STRING, v INT, f FLOAT)
++> INSERT INTO t VALUES (1, 10, 100, 5, 1, 10, 'a', 10, 1.0), (2, 20, 200, 10, 10, 20, 'b', 20, NAN), (3, 30, 300, 15, 20, 30, 'c', 30, NULL), (4, NULL, NULL, NULL, 0, 100, NULL, 40, 2.0), (5, 30, 500, 50, 0, 10, 'e', 50, 3.0), (6, 10, 600, 60, 60, 60, 'f', 60, 4.0)
++---
++ok
++
++[plan]> SELECT id FROM t WHERE id IN (3, 1, 3)
++---
++Projection: t.id
++└─ KeyLookup: t (3, 1, 3)
++3
++1
++3
++
++> SELECT id FROM t WHERE id IN (3, 1, 3) ORDER BY id
++> SELECT id FROM t WHERE k IN (10, 30, NULL) ORDER BY id
++> SELECT id FROM t WHERE k NOT IN (10, 30) ORDER BY id
++> SELECT id FROM t WHERE u BETWEEN 150 AND 500 ORDER BY id
++> SELECT id FROM t WHERE f IN (NAN, 1, 2) ORDER BY id
++> SELECT id FROM t WHERE n BETWEEN lo AND hi ORDER BY id
++> SELECT id FROM t WHERE 10 IN (n, lo, hi) ORDER BY id
++> SELECT id FROM t WHERE k IN (id * 10, 30) ORDER BY id
++> SELECT id FROM t WHERE NOT id IN (1, 2) AND v BETWEEN 20 AND 50 OR s IN ('f') ORDER BY id
++---
++1
++3
++3
++1
++3
++5
++6
++2
++2
++3
++5
++1
++4
++1
++2
++6
++1
++2
++5
++1
++2
++3
++5
++3
++4
++5
++6
++
++!> SELECT name FROM t ORDER BY v BETWEEN 10 AND 20 DESC, id DESC
++---
++Error: invalid input: unknown column name
++
++> SELECT s FROM t ORDER BY v BETWEEN 10 AND 20 DESC, id DESC
++> SELECT id, v IN (20, 40) AS x FROM t ORDER BY x, id LIMIT 3 OFFSET 1
++> SELECT 'yes' WHERE 3 IN (1, 2, 3)
++---
++'b'
++'a'
++'f'
++'e'
++NULL
++'c'
++3, FALSE
++5, FALSE
++6, FALSE
++'yes'
++
++> SELECT 'yes' WHERE 4 IN (1, 2, 3)
++---
++ok
++
++!> SELECT id FROM t WHERE s NOT IN ('a', 2)
++!> SELECT id FROM t WHERE x IN (1)
++---
++Error: invalid input: can't compare 'a' and 2
++Error: invalid input: unknown column x
++
++# Aggregates.
++> SELECT SUM(v) BETWEEN 200 AND 210, 20 BETWEEN MIN(v) AND MAX(v), 6 IN (COUNT(v), COUNT(*)), COUNT(v IN (10, 20)), MAX(v BETWEEN 10 AND 20) FROM t
++> SELECT v BETWEEN 10 AND 30, COUNT(*) FROM t GROUP BY v BETWEEN 10 AND 30
++> SELECT k, COUNT(*) FROM t GROUP BY k HAVING SUM(v) BETWEEN 50 AND 80 AND k IN (10, 30) ORDER BY k
++> SELECT k FROM t GROUP BY k ORDER BY MAX(v) IN (60, 30) DESC, k
++---
++TRUE, TRUE, TRUE, 6, TRUE
++FALSE, 3
++TRUE, 3
++10, 2
++30, 2
++10
++NULL
++20
++30
++
++# Joins.
++> CREATE TABLE b (id INT PRIMARY KEY, lo INT, hi INT)
++> INSERT INTO b VALUES (1, 0, 15), (2, 25, 35), (3, 100, 200)
++> SELECT t.id, b.id FROM t JOIN b ON t.v BETWEEN b.lo AND b.hi ORDER BY t.id, b.id
++> SELECT t.id, b.id FROM t LEFT JOIN b ON b.id IN (t.id, t.n) ORDER BY t.id, b.id
++> SELECT t.id, b.id FROM t RIGHT JOIN b ON t.v NOT BETWEEN b.lo AND b.hi AND t.id IN (1) ORDER BY b.id
++---
++1, 1
++3, 2
++1, 1
++2, 2
++3, 3
++4, NULL
++5, NULL
++6, NULL
++NULL, 1
++1, 2
++1, 3
++
++# Writes.
++> CREATE TABLE w (id INT PRIMARY KEY, flag BOOLEAN DEFAULT 2 BETWEEN 1 AND 3, v INT)
++> INSERT INTO w VALUES (1, 5 IN (1, 2), 10), (2, NULL, 20), (3, TRUE, 50)
++> INSERT INTO w (id, v) VALUES (4, 60)
++> UPDATE w SET flag = v BETWEEN 15 AND 55 WHERE id IN (1, 2, 4)
++> SELECT * FROM w
++> DELETE FROM w WHERE v NOT BETWEEN 15 AND 55
++> SELECT * FROM w
++---
++1, FALSE, 10
++2, TRUE, 20
++3, TRUE, 50
++4, FALSE, 60
++2, TRUE, 20
++3, TRUE, 50
+diff --git a/src/sql/testscripts/task/between_in_semantics b/src/sql/testscripts/task/between_in_semantics
+new file mode 100644
+index 0000000..42eef5f
+--- /dev/null
++++ b/src/sql/testscripts/task/between_in_semantics
+@@ -0,0 +1,153 @@
++# BETWEEN and IN: semantics, precedence, errors.
++
++> SELECT 2 BETWEEN 1 AND 3, 1 BETWEEN 1 AND 3, 3 BETWEEN 1 AND 3, 2 BETWEEN 3 AND 1, 2 NOT BETWEEN 3 AND 1
++> SELECT 1 IN (1.0), 2 BETWEEN 1.5 AND 2.0, 'a' IN ('A'), FALSE BETWEEN FALSE AND TRUE
++> SELECT NAN IN (NAN), NAN BETWEEN 0 AND 1, NAN NOT BETWEEN 0 AND 1
++> SELECT NULL IN (1, 2), NULL NOT IN (1, 2), NULL IN (NULL)
++> SELECT 1 IN (1, NULL), 1 IN (2, NULL), 1 NOT IN (1, NULL), 1 NOT IN (2, NULL)
++> SELECT NULL BETWEEN 1 AND 3, 2 BETWEEN NULL AND 3, 2 BETWEEN 1 AND NULL, NULL NOT BETWEEN 1 AND 3, 2 NOT BETWEEN NULL AND 3, 2 NOT BETWEEN 1 AND NULL
++> SELECT 5 BETWEEN NULL AND 3, 0 BETWEEN 1 AND NULL, 5 NOT BETWEEN NULL AND 3, 0 NOT BETWEEN 1 AND NULL
++> SELECT NULL IN ('a', 1), NULL BETWEEN 'a' AND TRUE
++> SELECT 1 IN (1, 1, 1)
++---
++TRUE, TRUE, TRUE, FALSE, TRUE
++TRUE, TRUE, FALSE, TRUE
++FALSE, FALSE, TRUE
++NULL, NULL, NULL
++TRUE, NULL, FALSE, NULL
++NULL, NULL, NULL, NULL, NULL, NULL
++FALSE, FALSE, TRUE, TRUE
++NULL, NULL
++TRUE
++
++!> SELECT 1 IN ('a')
++!> SELECT 'a' NOT IN (TRUE)
++!> SELECT 1 BETWEEN 'a' AND 2
++!> SELECT 'a' BETWEEN 1 AND 2
++!> SELECT 1 IN (1, 'a')
++!> SELECT 1 BETWEEN 2 AND 'a'
++!> SELECT 1 IN (1, 1 / 0)
++!> SELECT 2 BETWEEN 1 AND 3 AND 4
++---
++Error: invalid input: can't compare 1 and 'a'
++Error: invalid input: can't compare 'a' and TRUE
++Error: invalid input: can't compare 1 and 'a'
++Error: invalid input: can't compare 'a' and 1
++Error: invalid input: can't compare 1 and 'a'
++Error: invalid input: can't compare 1 and 'a'
++Error: invalid input: can't divide by zero
++Error: invalid input: can't AND TRUE and 4
++
++# Precedence.
++> SELECT 1 + 1 BETWEEN 1 AND 3, 1 < 2 IN (TRUE), 1 = 1 IN (TRUE), 'a' LIKE 'a' IN (TRUE)
++> SELECT 5 BETWEEN 1 AND 2 + 4, 2 BETWEEN 1 AND 3 AND FALSE, 1 + 1 IN (2) AND TRUE, 1 + 1 BETWEEN 1 AND 3 AND TRUE
++> SELECT 1 + 1 IN (3) OR TRUE, 1 IN (1) = TRUE, 1 IN (1) IN (TRUE), 1 BETWEEN 0 AND 2 = TRUE
++> SELECT 3 BETWEEN 1 AND 2 BETWEEN FALSE AND FALSE, 2 IN (NULL) IS NULL, NULL IS NULL IN (TRUE)
++> SELECT NOT 1 IN (2), NOT 1 NOT IN (2), TRUE IN (TRUE AND FALSE OR 1 = 1, FALSE), 2 between 1 and 3, 2 nOt iN (2)
++> SELECT 1 IN (1) AS x, 2 BETWEEN 1 AND 3
++---
++TRUE, TRUE, TRUE, TRUE
++TRUE, FALSE, TRUE, TRUE
++TRUE, TRUE, TRUE, TRUE
++TRUE, TRUE, TRUE
++TRUE, FALSE, TRUE, TRUE, FALSE
++TRUE, TRUE
++
++[header]> SELECT 1 IN (1) AS x, 2 BETWEEN 1 AND 3
++---
++x, 
++TRUE, TRUE
++
++# Bounds extend over comparisons: 1 <= (2 > 1).
++!> SELECT 1 BETWEEN 0 AND 2 > 1
++---
++Error: invalid input: can't compare 1 and TRUE
++
++# Syntax errors.
++!> SELECT 1 IN ()
++!> SELECT 1 NOT IN ()
++!> SELECT 1 IN (1, )
++!> SELECT 1 IN (1 2)
++!> SELECT 1 NOT IN (1, 2; 3)
++!> SELECT 1 IN 1
++!> SELECT 1 NOT IN 1, 2
++!> SELECT 1 BETWEEN 1 OR 2
++!> SELECT 1 BETWEEN 1, 2
++!> SELECT 1 BETWEEN 1 2
++!> SELECT 1 IN
++!> SELECT 1 IN (1, 2
++!> SELECT 1 BETWEEN 1
++!> SELECT 1 BETWEEN 1 AND
++!> SELECT 1 NOT
++!> SELECT 1 NOT 2
++!> SELECT 1 NOT NULL
++!> SELECT IN (1)
++!> SELECT BETWEEN 1 AND 2
++---
++Error: invalid input: expected expression atom, found )
++Error: invalid input: expected expression atom, found )
++Error: invalid input: expected expression atom, found )
++Error: invalid input: expected token ), found 2
++Error: invalid input: expected token ), found ;
++Error: invalid input: expected token (, found 1
++Error: invalid input: expected token (, found 1
++Error: invalid input: expected token AND, found OR
++Error: invalid input: expected token AND, found ,
++Error: invalid input: expected token AND, found 2
++Error: invalid input: unexpected end of input
++Error: invalid input: unexpected end of input
++Error: invalid input: unexpected end of input
++Error: invalid input: unexpected end of input
++Error: invalid input: unexpected end of input
++Error: invalid input: unexpected token 2
++Error: invalid input: unexpected token NULL
++Error: invalid input: expected expression atom, found IN
++Error: invalid input: expected expression atom, found BETWEEN
++
++# Reserved words.
++!> CREATE TABLE between (id INT PRIMARY KEY)
++!> CREATE TABLE t (id INT PRIMARY KEY, in INT)
++!> SELECT 1 AS in
++---
++Error: invalid input: expected identifier, got BETWEEN
++Error: invalid input: expected identifier, got IN
++Error: invalid input: expected identifier, got IN
++
++> CREATE TABLE "in" (id INT PRIMARY KEY, "between" INT)
++> INSERT INTO "in" VALUES (1, 5)
++> SELECT "in".id, "between" BETWEEN 1 AND 10 FROM "in" WHERE "in"."between" IN (5)
++schema in
++---
++1, TRUE
++CREATE TABLE "in" (
++  id INTEGER PRIMARY KEY,
++  "between" INTEGER DEFAULT NULL
++)
++
++!> SELECT in.id FROM "in"
++!> SELECT "in".between FROM "in"
++---
++Error: invalid input: expected expression atom, found IN
++Error: invalid input: expected identifier, got BETWEEN
++
++# Defaults.
++> CREATE TABLE d (id INT PRIMARY KEY, n INT DEFAULT 1 NOT NULL, p BOOLEAN DEFAULT 2 NOT IN (1, 3) NOT NULL, q BOOLEAN DEFAULT 2 NOT BETWEEN 1 AND 3 NULL, flag BOOLEAN DEFAULT 2 BETWEEN 1 AND 3)
++schema d
++---
++CREATE TABLE d (
++  id INTEGER PRIMARY KEY,
++  n INTEGER NOT NULL DEFAULT 1,
++  p BOOLEAN NOT NULL DEFAULT TRUE,
++  q BOOLEAN DEFAULT FALSE,
++  flag BOOLEAN DEFAULT TRUE
++)
++
++!> CREATE TABLE e (id INT PRIMARY KEY, n INT DEFAULT 1 NOT 2)
++!> CREATE TABLE e (id INT PRIMARY KEY, n INT DEFAULT 1 NOT NULL NOT NULL)
++!> CREATE TABLE e (id INT PRIMARY KEY, n INT DEFAULT (1 NOT NULL))
++!> CREATE TABLE e (id INT PRIMARY KEY, n BOOLEAN DEFAULT 1 IN (1 NOT NULL))
++---
++Error: invalid input: expected token NULL, found 2
++Error: invalid input: nullability already set for column n
++Error: invalid input: unexpected token NULL
++Error: invalid input: unexpected token NULL
+diff --git a/tests/scripts/task/between_in_cluster b/tests/scripts/task/between_in_cluster
+new file mode 100644
+index 0000000..a92804d
+--- /dev/null
++++ b/tests/scripts/task/between_in_cluster
+@@ -0,0 +1,39 @@
++# BETWEEN and IN through a cluster.
++
++cluster nodes=3
++---
++ok
++
++c1:> CREATE TABLE t (id INT PRIMARY KEY, v INT INDEX, flag BOOLEAN DEFAULT 2 BETWEEN 1 AND 3)
++c1:> INSERT INTO t (id, v) VALUES (1, 10), (2, 20), (3, 30)
++c2:[header]> SELECT id, v BETWEEN 15 AND 25, v IN (10, 30) AS edge FROM t WHERE id NOT IN (2) ORDER BY id
++c2:table t
++---
++c2: t.id, , edge
++c2: 1, FALSE, TRUE
++c2: 3, FALSE, TRUE
++c2: CREATE TABLE t (
++c2:   id INTEGER PRIMARY KEY,
++c2:   v INTEGER DEFAULT NULL INDEX,
++c2:   flag BOOLEAN DEFAULT TRUE
++c2: )
++
++# Write conflicts.
++c1:> BEGIN
++c2:> BEGIN
++c1:> UPDATE t SET flag = v BETWEEN 15 AND 25 WHERE id IN (1, 2)
++c2:!> DELETE FROM t WHERE v IN (20)
++c1:> COMMIT
++c2:> ROLLBACK
++c3:> SELECT * FROM t WHERE v BETWEEN 0 AND 100 ORDER BY id
++---
++c2: Error: serialization failure, retry transaction
++c3: 1, 10, FALSE
++c3: 2, 20, TRUE
++c3: 3, 30, TRUE
++
++c1:!> SELECT 1 IN ()
++c1:!> SELECT 1 IN ('a')
++---
++c1: Error: invalid input: expected expression atom, found )
++c1: Error: invalid input: can't compare 1 and 'a'

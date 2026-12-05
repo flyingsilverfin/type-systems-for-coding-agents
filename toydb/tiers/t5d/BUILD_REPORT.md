@@ -39,4 +39,6 @@ first statement that uses the missing feature. E3 is the behavioural check that 
 Records are in `../../../build_t5d/`:
 
 * `m1_pass1.json`, `m1_pass2.json`, `realism_pass1.json`, `realism_pass2.json`, `phase2.json`, `phase3.json`;
-* the clean → pass 1 → pass 2 history, in `diffrepo/`.
+* the degradation as patches: `degrade_pass1.patch` (clean → pass 1), `degrade_pass2.patch` (pass 1 → pass 2) and
+  `degrade_hand_fixes.patch` (the two hand fixes). Applied in order to `tiers/t5/python`, they give this base
+  without its task script directories.

@@ -1,0 +1,361 @@
+diff --git a/src/sql/parser/ast.rs b/src/sql/parser/ast.rs
+index 1f8453a..54b47f3 100644
+--- a/src/sql/parser/ast.rs
++++ b/src/sql/parser/ast.rs
+@@ -344,6 +344,41 @@ pub enum Operator {
+     Subtract(Box<Expression>, Box<Expression>),     // a - b
+ 
+     Like(Box<Expression>, Box<Expression>), // a LIKE b
++
++    /// a [NOT] BETWEEN low AND high: (expr, low, high, negated).
++    Between(Box<Expression>, Box<Expression>, Box<Expression>, bool),
++    /// a [NOT] IN (e1, ..., eN): (expr, list, negated).
++    In(Box<Expression>, Vec<Expression>, bool),
++}
++
++impl Operator {
++    /// Expands BETWEEN and IN into the equivalent AND/OR/comparison
++    /// expressions. Other operators are returned as is.
++    pub fn expand(self) -> Expression {
++        match self {
++            Self::Between(expr, low, high, negated) => {
++                let ge = Self::GreaterThanOrEqual(expr.clone(), low).into();
++                let le = Self::LessThanOrEqual(expr, high).into();
++                let and: Expression = Self::And(ge, le).into();
++                match negated {
++                    true => Self::Not(and.into()).into(),
++                    false => and,
++                }
++            }
++            Self::In(expr, list, negated) => {
++                let or = list
++                    .into_iter()
++                    .map(|e| Expression::from(Self::Equal(expr.clone(), e.into())))
++                    .reduce(|lhs, rhs| Self::Or(lhs.into(), rhs.into()).into())
++                    .expect("empty IN list"); // enforced by parser
++                match negated {
++                    true => Self::Not(or.into()).into(),
++                    false => or,
++                }
++            }
++            op => Expression::Operator(op),
++        }
++    }
+ }
+ 
+ impl Expression {
+@@ -380,6 +415,11 @@ impl Expression {
+                 | IsNot(expr, _)
+                 | Negate(expr)
+                 | Not(expr) => expr.walk(visitor),
++
++                Between(expr, low, high, _) => {
++                    expr.walk(visitor) && low.walk(visitor) && high.walk(visitor)
++                }
++                In(expr, list, _) => expr.walk(visitor) && list.iter().all(|e| e.walk(visitor)),
+             },
+ 
+             Self::Function(_, exprs) => exprs.iter().any(|expr| expr.walk(visitor)),
+@@ -430,6 +470,16 @@ impl Expression {
+                 | IsNot(expr, _)
+                 | Negate(expr)
+                 | Not(expr) => expr.collect(visitor, exprs),
++
++                Between(expr, low, high, _) => {
++                    expr.collect(visitor, exprs);
++                    low.collect(visitor, exprs);
++                    high.collect(visitor, exprs);
++                }
++                In(expr, list, _) => {
++                    expr.collect(visitor, exprs);
++                    list.iter().for_each(|e| e.collect(visitor, exprs));
++                }
+             },
+ 
+             Self::Function(_, args) => args.iter().for_each(|arg| arg.collect(visitor, exprs)),
+@@ -470,6 +520,15 @@ impl Expression {
+                 Subtract(lhs, rhs) => Subtract(xform(lhs), xform(rhs)),
+ 
+                 Like(lhs, rhs) => Like(xform(lhs), xform(rhs)),
++
++                Between(expr, low, high, negated) => {
++                    Between(xform(expr), xform(low), xform(high), negated)
++                }
++                In(expr, list, negated) => In(
++                    xform(expr),
++                    list.into_iter().map(|e| e.transform(f)).collect(),
++                    negated,
++                ),
+             }),
+             Self::Function(name, args) => {
+                 Self::Function(name, args.into_iter().map(|arg| arg.transform(f)).collect())
+@@ -488,6 +547,7 @@ impl Expression {
+             Self::Operator(Operator::IsNot(expr, literal)) => {
+                 Operator::Not(Operator::Is(expr, literal).into()).into()
+             }
++            Self::Operator(op @ (Operator::Between(..) | Operator::In(..))) => op.expand(),
+             expr => expr,
+         })
+     }
+diff --git a/src/sql/parser/digest.rs b/src/sql/parser/digest.rs
+index 9e70c61..5e98fc3 100644
+--- a/src/sql/parser/digest.rs
++++ b/src/sql/parser/digest.rs
+@@ -254,6 +254,20 @@ fn expression(expr: &Expression) -> String {
+         Subtract(lhs, rhs) => infix(lhs, "-", rhs, precedence),
+ 
+         Like(lhs, rhs) => infix(lhs, "LIKE", rhs, precedence),
++
++        Between(expr, low, high, negated) => format!(
++            "{} {}BETWEEN {} AND {}",
++            operand(expr, precedence),
++            if *negated { "NOT " } else { "" },
++            operand(low, precedence + 1),
++            operand(high, precedence + 1)
++        ),
++        In(expr, list, negated) => format!(
++            "{} {}IN ({})",
++            operand(expr, precedence),
++            if *negated { "NOT " } else { "" },
++            expressions(list)
++        ),
+     }
+ }
+ 
+@@ -295,7 +309,13 @@ fn precedence(expr: &Expression) -> u8 {
+             Or(_, _) => 1,
+             And(_, _) => 2,
+             Not(_) => 3,
+-            Equal(_, _) | NotEqual(_, _) | Like(_, _) | Is(_, _) | IsNot(_, _) => 4,
++            Equal(_, _)
++            | NotEqual(_, _)
++            | Like(_, _)
++            | Is(_, _)
++            | IsNot(_, _)
++            | Between(..)
++            | In(..) => 4,
+             GreaterThan(_, _)
+             | GreaterThanOrEqual(_, _)
+             | LessThan(_, _)
+diff --git a/src/sql/parser/lexer.rs b/src/sql/parser/lexer.rs
+index 7c89259..81c18bd 100644
+--- a/src/sql/parser/lexer.rs
++++ b/src/sql/parser/lexer.rs
+@@ -91,6 +91,7 @@ pub enum Keyword {
+     As,
+     Asc,
+     Begin,
++    Between,
+     Bool,
+     Boolean,
+     By,
+@@ -113,6 +114,7 @@ pub enum Keyword {
+     Having,
+     If,
+     Import,
++    In,
+     Index,
+     Infinity,
+     Inner,
+@@ -177,6 +179,7 @@ impl TryFrom<&str> for Keyword {
+             "asc" => Self::Asc,
+             "and" => Self::And,
+             "begin" => Self::Begin,
++            "between" => Self::Between,
+             "bool" => Self::Bool,
+             "boolean" => Self::Boolean,
+             "by" => Self::By,
+@@ -199,6 +202,7 @@ impl TryFrom<&str> for Keyword {
+             "having" => Self::Having,
+             "if" => Self::If,
+             "import" => Self::Import,
++            "in" => Self::In,
+             "index" => Self::Index,
+             "infinity" => Self::Infinity,
+             "inner" => Self::Inner,
+@@ -261,6 +265,7 @@ impl Display for Keyword {
+             Self::Asc => "ASC",
+             Self::And => "AND",
+             Self::Begin => "BEGIN",
++            Self::Between => "BETWEEN",
+             Self::Bool => "BOOL",
+             Self::Boolean => "BOOLEAN",
+             Self::By => "BY",
+@@ -283,6 +288,7 @@ impl Display for Keyword {
+             Self::Having => "HAVING",
+             Self::If => "IF",
+             Self::Import => "IMPORT",
++            Self::In => "IN",
+             Self::Index => "INDEX",
+             Self::Infinity => "INFINITY",
+             Self::Inner => "INNER",
+@@ -339,6 +345,7 @@ impl Display for Keyword {
+ /// lexical tokens (e.g. keyword, number, string, etc), which are passed on to
+ /// the SQL parser. In doing so, it strips away basic syntactic noise such as
+ /// whitespace, case, and quotes, and performs initial symbol validation.
++#[derive(Clone)]
+ pub struct Lexer<'a> {
+     chars: Peekable<Chars<'a>>,
+ }
+diff --git a/src/sql/parser/parser.rs b/src/sql/parser/parser.rs
+index 8bded4a..f964ac4 100644
+--- a/src/sql/parser/parser.rs
++++ b/src/sql/parser/parser.rs
+@@ -16,6 +16,10 @@ use crate::sql::types::DataType;
+ /// the planner.
+ pub struct Parser<'a> {
+     pub lexer: Peekable<Lexer<'a>>,
++    /// True while parsing a column DEFAULT expression outside of any
++    /// parentheses, where a NOT that isn't followed by BETWEEN or IN ends the
++    /// expression (it's a NOT NULL column constraint).
++    in_default: bool,
+ }
+ 
+ impl Parser<'_> {
+@@ -45,7 +49,7 @@ impl Parser<'_> {
+ 
+     /// Creates a new parser for the given raw SQL string.
+     fn new(input: &str) -> Parser<'_> {
+-        Parser { lexer: Lexer::new(input).peekable() }
++        Parser { lexer: Lexer::new(input).peekable(), in_default: false }
+     }
+ 
+     /// Fetches the next lexer token, or errors if none is found.
+@@ -246,7 +250,12 @@ impl Parser<'_> {
+                     }
+                     column.nullable = Some(false)
+                 }
+-                Keyword::Default => column.default = Some(self.parse_expression()?),
++                Keyword::Default => {
++                    self.in_default = true;
++                    let default = self.parse_expression();
++                    self.in_default = false;
++                    column.default = Some(default?)
++                }
+                 Keyword::Unique => column.unique = true,
+                 Keyword::Index => column.index = true,
+                 Keyword::References => column.references = Some(self.next_ident()?),
+@@ -673,6 +682,70 @@ impl Parser<'_> {
+         self.parse_expression_at(0)
+     }
+ 
++    /// Parses an expression nested inside parentheses, function arguments or
++    /// lists, where column constraints can't follow.
++    fn parse_nested_expression(&mut self) -> Result<ast::Expression> {
++        let in_default = std::mem::replace(&mut self.in_default, false);
++        let result = self.parse_expression();
++        self.in_default = in_default;
++        result
++    }
++
++    /// Parses a BETWEEN or IN operator (optionally negated) applied to lhs, if
++    /// there is one at a precedence of at least min_precedence. All of these
++    /// have the same precedence as =.
++    fn parse_between_in_at(
++        &mut self,
++        lhs: &mut Option<ast::Expression>,
++        min_precedence: Precedence,
++    ) -> Result<bool> {
++        const PRECEDENCE: Precedence = 4;
++        if PRECEDENCE < min_precedence {
++            return Ok(false);
++        }
++        let negated = match self.peek()? {
++            Some(Token::Keyword(Keyword::Between | Keyword::In)) => false,
++            Some(Token::Keyword(Keyword::Not)) => {
++                // In a column DEFAULT, NOT is only ours if BETWEEN/IN follows.
++                if self.in_default {
++                    let mut lookahead = self.lexer.clone();
++                    lookahead.next();
++                    match lookahead.next() {
++                        Some(Ok(Token::Keyword(Keyword::Between | Keyword::In))) => {}
++                        _ => return Ok(false),
++                    }
++                }
++                self.next()?;
++                true
++            }
++            _ => return Ok(false),
++        };
++        let expr = Box::new(lhs.take().expect("lhs"));
++        let operator = match self.next()? {
++            Token::Keyword(Keyword::Between) => {
++                let low = self.parse_expression_at(PRECEDENCE + 1)?;
++                self.expect(Keyword::And.into())?;
++                let high = self.parse_expression_at(PRECEDENCE + 1)?;
++                ast::Operator::Between(expr, low.into(), high.into(), negated)
++            }
++            Token::Keyword(Keyword::In) => {
++                self.expect(Token::OpenParen)?;
++                let mut list = Vec::new();
++                loop {
++                    list.push(self.parse_nested_expression()?);
++                    if !self.next_is(Token::Comma) {
++                        break;
++                    }
++                }
++                self.expect(Token::CloseParen)?;
++                ast::Operator::In(expr, list, negated)
++            }
++            token => return errinput!("unexpected token {token}"),
++        };
++        *lhs = Some(operator.into());
++        Ok(true)
++    }
++
+     /// Parses an expression at the given minimum precedence.
+     fn parse_expression_at(&mut self, min_precedence: Precedence) -> Result<ast::Expression> {
+         // If the left-hand side is a prefix operator, recursively parse it and
+@@ -697,11 +770,17 @@ impl Parser<'_> {
+         // The right-hand side expression parsing will recursively apply any
+         // infix operators at or above this operator's precedence to the
+         // right-hand side.
+-        while let Some(infix) = self.parse_infix_operator_at(min_precedence) {
++        let mut lhs_opt = Some(lhs);
++        loop {
++            if self.parse_between_in_at(&mut lhs_opt, min_precedence)? {
++                continue;
++            }
++            let Some(infix) = self.parse_infix_operator_at(min_precedence) else { break };
+             let next_precedence = infix.precedence() + infix.associativity();
+             let rhs = self.parse_expression_at(next_precedence)?;
+-            lhs = infix.into_expression(lhs, rhs);
++            lhs_opt = Some(infix.into_expression(lhs_opt.take().expect("lhs"), rhs));
+         }
++        let mut lhs = lhs_opt.expect("lhs");
+ 
+         // Apply any postfix operators after the binary operator. Consider e.g.
+         // 1 + NULL IS NULL.
+@@ -742,7 +821,7 @@ impl Parser<'_> {
+                     if !args.is_empty() {
+                         self.expect(Token::Comma)?;
+                     }
+-                    args.push(self.parse_expression()?);
++                    args.push(self.parse_nested_expression()?);
+                 }
+                 ast::Expression::Function(name, args)
+             }
+@@ -755,7 +834,7 @@ impl Parser<'_> {
+ 
+             // Parenthesized expression.
+             Token::OpenParen => {
+-                let expr = self.parse_expression()?;
++                let expr = self.parse_nested_expression()?;
+                 self.expect(Token::CloseParen)?;
+                 expr
+             }
+diff --git a/src/sql/planner/planner.rs b/src/sql/planner/planner.rs
+index 580fd7f..9e060a0 100644
+--- a/src/sql/planner/planner.rs
++++ b/src/sql/planner/planner.rs
+@@ -562,6 +562,10 @@ impl<'a, C: Catalog> Planner<'a, C> {
+                     let is = ast::Operator::Is(expr, literal);
+                     return Self::build_expression(ast::Operator::Not(is.into()).into(), scope);
+                 }
++                // BETWEEN and IN are normally desugared already.
++                op @ (ast::Operator::Between(..) | ast::Operator::In(..)) => {
++                    return Self::build_expression(op.expand(), scope);
++                }
+                 ast::Operator::LessThan(lhs, rhs) => LessThan(build(lhs)?, build(rhs)?),
+                 ast::Operator::LessThanOrEqual(lhs, rhs) => Or(
+                     LessThan(build(lhs.clone())?, build(rhs.clone())?).into(),
