@@ -69,9 +69,27 @@ Agents of varying strength (Claude Haiku, Sonnet, and Opus) were given identical
 Their only feedback was a standard developer loop: compiler errors (in Rust), one visible test, and a local
 `./check.sh` script. Held-back tests determined final correctness.
 
+The same tasks (BETWEEN/IN, CASE, DATE, DISTINCT, ALTER, release, plus a bugfix at Tiers 1–2) run at every tier,
+but they are not the same work at each tier. Every tier adds layers that a change to a core type must reach, and
+the hidden tests grow to cover them. At Tier 5, a task touches far more code than the task of the same name at
+Tier 3. **Compare models and languages within one tier.** Across tiers, only the trends compare: Haiku passing
+10/18 in Rust at Tier 3 doesn't mean it beat Sonnet's 4/18 at Tier 5.
+
 ## Key Findings
 
 **Types tell you *where* a change must go, not *what* it must do.**
+
+Passes at a glance, out of 18 runs per cell (Rust · Python). Read each column on its own, since tasks grow with
+the tier:
+
+| Model | Tier 3 | Tier 4 | Tier 5 | Tier 5d (degraded Python) |
+|---|---|---|---|---|
+| Haiku · low | 10 · 5 | 2 · 1 | 1 · 0 | 0 |
+| Sonnet · medium | 11 · 12 | 3 · 2 | 4 · 3 | 1 |
+| Opus · high | 18 · 13 | 8 · 4 | 10 · 4 | 6 |
+
+Within every tier, Opus passes the most, and Haiku never passes more than Sonnet in the same language. Tiers 1–2
+ran Haiku and Opus once per task, and nearly everything passed (27/28 and 28/28).
 
 ### 1. Small codebases show no difference (Tiers 1–2)
 
